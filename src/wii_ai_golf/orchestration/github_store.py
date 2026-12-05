@@ -1,8 +1,8 @@
 """GitHub-backed Work Queue persistence, isolated integration phase.
 
-Not an authorization broker. Only explicitly named disposable test refs may
-be mutated until cutover review. All timestamps and transition authorization
-must come from the future broker, never from this transport.
+Not an authorization broker. Disposable refs retain their original API.
+Production is an explicit private-repository, host-bound bootstrap and
+cutover path; ordinary worker and external-effect writes remain disabled.
 """
 from __future__ import annotations
 
@@ -1062,15 +1062,30 @@ class GitTreeIndex(IncrementalIndex):
         self._bind(digest, tree)
 
 
+@dataclass(frozen=True)
+class ProductionBinding:
+    """Trusted host configuration, never accepted from a worker or HTTP body.
+
+    The operator must independently review and pin the private repository,
+    its seed commit, the goal and the complete authenticated shadow state.
+    This is not a credential or proof of external effect settlement.
+    """
+    repository_id: int
+    seed_head: str
+    goal_sha: str
+    shadow_sha256: str
+    authorizer: object
+
+
 class GitHubStore:
     """Read a pinned ref and propose a single-parent, non-forced transition.
 
-    Production state is read-only at this phase. The callable transport can
-    be GitHubRest or a fixture. A caller holding direct write credentials
-    can bypass the model; this class must not be distributed to workers
-    with broker credentials.
+    Production writes require explicit host binding and a private repository.
+    A caller holding direct write credentials can bypass the model; do not
+    distribute this class with broker credentials to workers. The host must
+    prevent concurrent changes to repository visibility and writer access.
     """
-    def __init__(self, transport, repository, branch):
+    def __init__(self, transport, repository, branch, *, production=None):
         check(isinstance(repository, str) and _REPO.fullmatch(repository)
               and all(p not in (".", "..") for p in repository.split("/")), "repository")
         check(isinstance(branch, str) and
@@ -1078,13 +1093,50 @@ class GitHubStore:
         self.call = transport
         self.prefix = "/repos/" + repository + "/git/"
         self.branch = branch
+        self._production = production
+        if production is not None:
+            check(branch == STATE_REF and type(production) is ProductionBinding
+                  and type(production.repository_id) is int and production.repository_id > 0
+                  and type(production.shadow_sha256) is str
+                  and _DIGEST.fullmatch(production.shadow_sha256)
+                  and callable(production.authorizer), "invalid production binding")
+            sha(production.seed_head)
+            sha(production.goal_sha)
+
+    @property
+    def production_bound(self):
+        return self.branch == STATE_REF and self._production is not None
+
+    def _verify_private(self):
+        check(self.production_bound, "production host binding required")
+        repository = self.prefix[len("/repos/"):-len("/git/")]
+        info = self.call("GET", "/repos/" + repository, None)
+        check(type(info) is dict and type(info.get("id")) is int
+              and info["id"] == self._production.repository_id
+              and info.get("full_name") == repository and info.get("private") is True
+              and info.get("visibility") == "private", "private repository identity mismatch")
+
+    def _production_approve(self, action, head, operation, digest, state):
+        self._verify_private()
+        sha(head)
+        model.ident(operation)
+        check(type(digest) is str and _DIGEST.fullmatch(digest), "approval digest")
+        repository = self.prefix[len("/repos/"):-len("/git/")]
+        check(self._production.authorizer(
+            repository, self._production.repository_id, self.branch, action,
+            head, operation, digest, archive_digest(canonical(state))) is True,
+            "production host authorization denied")
 
     def _api(self, method, endpoint, payload=None):
+        if self.branch == STATE_REF and method in ("POST", "PATCH"):
+            self._verify_private()
         result = self.call(method, self.prefix + endpoint, payload)
         check(type(result) is dict, "invalid GitHub object response")
         return result
 
     def _ref(self):
+        if self.production_bound:
+            self._verify_private()
         obj = self._api("GET", "ref/heads/" + quote(self.branch, safe="/"))
         check(obj.get("ref") == "refs/heads/" + self.branch, "unexpected ref")
         target = obj.get("object")
@@ -1402,7 +1454,7 @@ class GitHubStore:
         return tree
 
     def _hot_at(self, head):
-        self._writable()
+        self._hot_access()
         commit = self._api("GET", "commits/" + sha(head))
         check(commit.get("sha") == head and type(commit.get("tree")) is dict,
               "hot commit identity")
@@ -1429,6 +1481,10 @@ class GitHubStore:
         check(manifest["state"]["version"] == 3
               and all(run["status"] == "IN_PROGRESS" for run in manifest["state"]["runs"].values()),
               "noncompact hot state")
+        if self.production_bound:
+            check(model.dispatch_phase(manifest["state"]) is not None
+                  and manifest["state"]["oversight"]["goal_sha"] == self._production.goal_sha,
+                  "production dispatch and goal required")
         operation = model.ident(value["operation"])
         root_tree = entries["index"]["sha"]
         index = GitTreeIndex(self, manifest["root"], root_tree)
@@ -1445,7 +1501,7 @@ class GitHubStore:
 
     def read_hot(self):
         """Read the authoritative disposable hot root, not an arbitrary SHA."""
-        self._writable()
+        self._hot_access()
         return self._hot_at(self._ref())
 
     def hot_lookup_at(self, snap, kind, key):
@@ -1454,7 +1510,7 @@ class GitHubStore:
         The trusted caller obtains snap via read_hot. No worker-supplied
         snapshot is accepted by the broker.
         """
-        self._writable()
+        self._hot_access()
         check(isinstance(snap, HotSnapshot), "hot snapshot required")
         index = GitTreeIndex(self, snap.manifest["root"], snap.root_tree)
         return index.get(snap.manifest["root"], kind, key)
@@ -1468,7 +1524,7 @@ class GitHubStore:
         Position is a trusted host offset. Never expose this method directly
         to a worker or use a caller-supplied snapshot.
         """
-        self._writable()
+        self._hot_access()
         check(isinstance(snap, HotSnapshot), "hot snapshot required")
         model.ident(task)
         check(type(limit) is int and 1 <= limit <= 50, "history page limit")
@@ -1535,7 +1591,7 @@ class GitHubStore:
         return history_manifest(result)
 
     def hot_publication_at(self, snap, intent):
-        self._writable()
+        self._hot_access()
         check(isinstance(snap, HotSnapshot), "hot snapshot required")
         index = GitTreeIndex(self, snap.manifest["root"], snap.root_tree)
         return hot_publication(index, snap.manifest["root"], intent)
@@ -1553,7 +1609,7 @@ class GitHubStore:
             {"path": "hot.json", "mode": "100644", "type": "blob",
              "sha": self._put_archive_blob(raw)},
             {"path": "index", "mode": "040000", "type": "tree", "sha": root}])
-        obj = self._api("POST", "commits", {"message": "V3 disposable hot transition",
+        obj = self._api("POST", "commits", {"message": "V3 Work Queue hot transition",
                                             "tree": tree, "parents": [parent]})
         candidate = sha(obj.get("sha"))
         check(isinstance(obj.get("tree"), dict) and obj["tree"].get("sha") == tree
@@ -1606,16 +1662,25 @@ class GitHubStore:
     def initialize_hot(self, expected, operation):
         """Convert one full ledger to a hot root on a disposable ref only.
 
-        Conversion is irreversible through this test API; full-state readers
-        fail closed. Only completely settled journal history may be imported.
+        Conversion is irreversible; full-state readers fail closed. Production
+        conversion is restricted to the exact, inert, one-time shadow seed.
         """
-        self._writable()
+        self._hot_access()
         check(isinstance(expected, Snapshot), "full snapshot required")
         validate_envelope(expected.envelope)
+        if self.production_bound:
+            self._production_seed(expected.state)
+            seed = fingerprint(self._production.seed_head, expected.state)
+            check(expected.envelope["receipts"] == {"production-seed-" + seed:
+                  {"digest": seed, "revision": 0}} and not expected.envelope["artifacts"]
+                  and not expected.envelope["publications"], "production seed receipt required")
         model.ident(operation)
         check(operation.startswith("hot-"), "hot initialization operation prefix")
         check(operation not in expected.envelope["receipts"], "hot operation already used")
         digest = archive_digest(canonical(["initialize-hot", expected.head]))
+        if self.production_bound:
+            self._production_approve("initialize-hot", expected.head, operation,
+                                     digest, expected.state)
         current = self._ref()
         if current != expected.head:
             # Do not stage objects against a stale source. Reconcile only
@@ -1634,6 +1699,12 @@ class GitHubStore:
         manifest = self._backfill_hot_history(expected, manifest, index)
         state = copy.deepcopy(manifest["state"])
         state["revision"] += 1
+        if self.production_bound:
+            from . import cutover
+            state["dispatch"] = {"phase": cutover.V2_ACTIVE, "epoch": 0, "manifest": None}
+            root, counts = append_task_events(index, manifest["root"], manifest["event_counts"],
+                                              manifest["state"], state, operation)
+            manifest["root"], manifest["event_counts"] = root, counts
         model.validate(state)
         manifest["state"] = state
         manifest["root"] = index.record_receipt(manifest["root"], operation,
@@ -1649,6 +1720,37 @@ class GitHubStore:
         callback separately. Indexed events commit in the same root.
         """
         self._writable()
+        return self._publish_hot(expected, operation, digest, transition,
+                                 artifact=artifact, publication=publication)
+
+    def publish_production_cutover(self, expected, target, approval, observation,
+                                   now, *, plan=None):
+        """Only the host broker may call after independent cutover authorization.
+
+        No arbitrary transition callback, artifact or external effect is admitted.
+        The approved phase, exact head, goal and manifest are checked again.
+        """
+        from . import cutover
+        from dataclasses import asdict
+        self._verify_private()
+        check(isinstance(expected, HotSnapshot) and model.dispatch_phase(expected.state) is not None
+              and type(approval) is cutover.Approval and type(observation) is cutover.Observation
+              and approval.head == observation.head == expected.head
+              and observation.goal == self._production.goal_sha
+              and expected.manifest["pending_intent"] is None
+              and observation.v3_pending == 0, "production cutover pins")
+        plan = copy.deepcopy(plan)
+        proposed = model.propose_cutover(expected.state, target, approval, observation, now, plan=plan)
+        digest = archive_digest(canonical([self.prefix, self.branch, target,
+                                          asdict(approval), asdict(observation), plan]))
+        self._production_approve("cutover", expected.head, "cutover-" + digest,
+                                 digest, proposed)
+        return self._publish_hot(expected, "cutover-" + digest, digest,
+                                 lambda state, cold_exists: proposed)
+
+    def _publish_hot(self, expected, operation, digest, transition, *,
+                     artifact=None, publication=None):
+        self._hot_access()
         check(isinstance(expected, HotSnapshot), "hot snapshot required")
         model.ident(operation)
         IncrementalIndex._digest(digest)
@@ -1672,7 +1774,90 @@ class GitHubStore:
         return self._advance_hot(current.head, candidate, operation, digest)
 
     def _writable(self):
-        check(_TEST_REF.fullmatch(self.branch), "production writes disabled")
+        check(_TEST_REF.fullmatch(self.branch), "ordinary production writes disabled")
+
+    def _hot_access(self):
+        if self.production_bound:
+            self._verify_private()
+        else:
+            self._writable()
+
+    def _production_seed(self, state):
+        self._verify_private()
+        model.validate(state)
+        check(state["version"] == 2 and state["revision"] == 0 and not state["runs"]
+              and state["oversight"]["goal_sha"] == self._production.goal_sha
+              and bool(state["holds"])
+              and state["tasks"][model.MANAGER]["status"] == "BLOCKED"
+              and all(t["status"] in ("BLOCKED", "PARKED", "CLOSED")
+                      and t["fence"] == 0 for t in state["tasks"].values())
+              and archive_digest(canonical(state)) == self._production.shadow_sha256,
+              "production bootstrap requires exact inert shadow")
+
+    def bootstrap_production(self, initial_state):
+        """Create the sole production ref once; reconcile exact lost responses.
+
+        No overwrite or reset. A private seed commit is selected and pinned
+        by the operator; it is NOT a disposable queue or a public source ref.
+        """
+        state = copy.deepcopy(initial_state)
+        self._production_seed(state)
+        parent = self._production.seed_head
+        digest = fingerprint(parent, state)
+        operation = "production-seed-" + digest
+        self._production_approve("bootstrap", parent, operation, digest, state)
+
+        def existing(head):
+            try:
+                snap = self._at(head)
+            except StoreError:
+                snap = self._hot_at(head)
+                receipt = self._hot_receipt(snap, operation, digest, True)
+            else:
+                receipt = self._record(snap, operation, digest, True)
+            check(receipt is not None, "production ref already exists with different seed")
+            return receipt
+
+        try:
+            head = self._ref()
+        except HttpFailure as exc:
+            if exc.status != 404:
+                raise
+        else:
+            return existing(head)
+        commit = self._api("GET", "commits/" + parent)
+        check(commit.get("sha") == parent and type(commit.get("tree")) is dict,
+              "production seed commit")
+        tree_sha = sha(commit["tree"].get("sha"))
+        tree = self._api("GET", "trees/" + tree_sha)
+        check(tree.get("sha") == tree_sha and tree.get("truncated") is False
+              and type(tree.get("tree")) is list
+              and not any(isinstance(e, dict) and e.get("path") in
+                          (LEDGER, "archive-root.json", "archive.json", "hot.json")
+                          for e in tree["tree"]), "production seed is not a normal commit")
+        envelope = {"schema": 3, "state": state,
+                    "receipts": {operation: {"digest": digest, "revision": 0}},
+                    "artifacts": {}, "publications": {}}
+        candidate = self._candidate(parent, envelope)
+        check(self._at(candidate) == Snapshot(candidate, envelope), "production seed readback")
+        error = None
+        try:
+            result = self._api("POST", "refs",
+                               {"ref": "refs/heads/" + STATE_REF, "sha": candidate})
+            check(result.get("ref") == "refs/heads/" + STATE_REF
+                  and isinstance(result.get("object"), dict)
+                  and result["object"].get("sha") == candidate, "production create response")
+        except StoreError as exc:
+            error = exc
+        try:
+            receipt = existing(self._ref())
+        except (StoreError, model.LeaseError):
+            if isinstance(error, HttpFailure) and error.status in (401, 403):
+                raise error
+            raise UncertainWrite("production bootstrap not reconciled; do not replay blindly") from None
+        return Receipt(receipt.operation, receipt.revision, receipt.digest,
+                       receipt.observed_head, error is not None or receipt.observed_head != candidate)
+
 
     def _record(self, snap, operation, digest, replayed):
         row = snap.envelope["receipts"].get(operation)
