@@ -1074,6 +1074,7 @@ class ProductionBinding:
     seed_head: str
     goal_sha: str
     shadow_sha256: str
+    authorizer: object
 
 
 class GitHubStore:
@@ -1097,7 +1098,8 @@ class GitHubStore:
             check(branch == STATE_REF and type(production) is ProductionBinding
                   and type(production.repository_id) is int and production.repository_id > 0
                   and type(production.shadow_sha256) is str
-                  and _DIGEST.fullmatch(production.shadow_sha256), "invalid production binding")
+                  and _DIGEST.fullmatch(production.shadow_sha256)
+                  and callable(production.authorizer), "invalid production binding")
             sha(production.seed_head)
             sha(production.goal_sha)
 
@@ -1113,6 +1115,17 @@ class GitHubStore:
               and info["id"] == self._production.repository_id
               and info.get("full_name") == repository and info.get("private") is True
               and info.get("visibility") == "private", "private repository identity mismatch")
+
+    def _production_approve(self, action, head, operation, digest, state):
+        self._verify_private()
+        sha(head)
+        model.ident(operation)
+        check(type(digest) is str and _DIGEST.fullmatch(digest), "approval digest")
+        repository = self.prefix[len("/repos/"):-len("/git/")]
+        check(self._production.authorizer(
+            repository, self._production.repository_id, self.branch, action,
+            head, operation, digest, archive_digest(canonical(state))) is True,
+            "production host authorization denied")
 
     def _api(self, method, endpoint, payload=None):
         if self.branch == STATE_REF and method in ("POST", "PATCH"):
@@ -1665,6 +1678,9 @@ class GitHubStore:
         check(operation.startswith("hot-"), "hot initialization operation prefix")
         check(operation not in expected.envelope["receipts"], "hot operation already used")
         digest = archive_digest(canonical(["initialize-hot", expected.head]))
+        if self.production_bound:
+            self._production_approve("initialize-hot", expected.head, operation,
+                                     digest, expected.state)
         current = self._ref()
         if current != expected.head:
             # Do not stage objects against a stale source. Reconcile only
@@ -1727,6 +1743,8 @@ class GitHubStore:
         proposed = model.propose_cutover(expected.state, target, approval, observation, now, plan=plan)
         digest = archive_digest(canonical([self.prefix, self.branch, target,
                                           asdict(approval), asdict(observation), plan]))
+        self._production_approve("cutover", expected.head, "cutover-" + digest,
+                                 digest, proposed)
         return self._publish_hot(expected, "cutover-" + digest, digest,
                                  lambda state, cold_exists: proposed)
 
@@ -1769,8 +1787,10 @@ class GitHubStore:
         model.validate(state)
         check(state["version"] == 2 and state["revision"] == 0 and not state["runs"]
               and state["oversight"]["goal_sha"] == self._production.goal_sha
+              and bool(state["holds"])
+              and state["tasks"][model.MANAGER]["status"] == "BLOCKED"
               and all(t["status"] in ("BLOCKED", "PARKED", "CLOSED")
-                      for t in state["tasks"].values())
+                      and t["fence"] == 0 for t in state["tasks"].values())
               and archive_digest(canonical(state)) == self._production.shadow_sha256,
               "production bootstrap requires exact inert shadow")
 
@@ -1785,6 +1805,7 @@ class GitHubStore:
         parent = self._production.seed_head
         digest = fingerprint(parent, state)
         operation = "production-seed-" + digest
+        self._production_approve("bootstrap", parent, operation, digest, state)
 
         def existing(head):
             try:
