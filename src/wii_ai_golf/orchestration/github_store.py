@@ -610,6 +610,9 @@ def append_task_events(index, root, counts, before, after, operation, source_com
         emit(task, kind, data)
     if before["oversight"] != after["oversight"]:
         emit(model.MANAGER, "oversight_changed", after["oversight"])
+    if before.get("dispatch") != after.get("dispatch"):
+        emit(model.MANAGER, "dispatch_changed", {"before": before.get("dispatch"),
+                                                 "after": after["dispatch"]})
     return root, counts
 
 
@@ -674,6 +677,15 @@ def indexed_hot_transition(manifest, index, operation, digest, transition, *,
     proposed = transition(copy.deepcopy(state),
                           lambda key: index.get(root, "run", key) is not None)
     model.validate(proposed)
+    if proposed.get("dispatch") != state.get("dispatch"):
+        check(manifest["format"] == HOT_HISTORY_FORMAT and pending is None
+              and artifact is None and publication is None
+              and re.fullmatch(r"cutover-[0-9a-f]{64}", operation)
+              and "dispatch" in proposed,
+              "managed dispatch change requires dedicated settled transition")
+        check({k: v for k, v in proposed.items() if k not in ("dispatch", "revision", "clock")}
+              == {k: v for k, v in state.items() if k not in ("dispatch", "revision", "clock")},
+              "phase transition cannot mutate queue tasks or holds")
     check(proposed["version"] == 3 and proposed["revision"] == state["revision"] + 1
           and all(proposed["archived_fences"].get(k) == v
                   for k, v in state["archived_fences"].items())
