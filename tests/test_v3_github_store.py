@@ -846,8 +846,14 @@ class ProductionTests(unittest.TestCase):
         self.seed["holds"] = {
             "V2-" + k: {"paths": row["paths"], "resources": row["resources"]}
             for k, row in self.seed["tasks"].items() if k != model.MANAGER}
+        self.approvals = []
+        self.approve = True
+        def authorize(*pins):
+            self.approvals.append(pins)
+            return self.approve
         self.binding = store.ProductionBinding(
-            1234, BASE, "b" * 40, store.archive_digest(store.canonical(self.seed)))
+            1234, BASE, "b" * 40, store.archive_digest(store.canonical(self.seed)),
+            authorize)
         self.live = self.reopen()
 
     def reopen(self):
@@ -878,6 +884,38 @@ class ProductionTests(unittest.TestCase):
         with self.assertRaises(store.StoreError):
             self.live.bootstrap_test(BASE, self.seed, "test-seed")
         self.assertEqual(self.api.create_count, 0)
+
+    def test_host_authorization_and_seed_controls(self):
+        from dataclasses import replace
+        self.approve = False
+        with self.assertRaises(store.StoreError):
+            self.live.bootstrap_production(self.seed)
+        self.assertEqual(self.api.create_count, 0)
+        self.assertEqual(self.approvals[-1][:5],
+                         ('owner/private', 1234, store.STATE_REF, 'bootstrap', BASE))
+        self.approve = True
+        for bad in ('holds', 'fence', 'manager'):
+            changed = copy.deepcopy(self.seed)
+            if bad == 'holds':
+                changed['holds'] = {}
+            elif bad == 'fence':
+                changed['tasks']['a']['fence'] = 1
+            else:
+                changed['tasks'][model.MANAGER]['status'] = 'PARKED'
+            binding = replace(self.binding, shadow_sha256=store.archive_digest(store.canonical(changed)))
+            with self.assertRaises((store.StoreError, model.LeaseError)):
+                store.GitHubStore(self.api, 'owner/private', store.STATE_REF,
+                                  production=binding).bootstrap_production(changed)
+        self.assertEqual(self.api.create_count, 0)
+        self.live.bootstrap_production(self.seed)
+        full = self.live.read()
+        self.approve = False
+        with self.assertRaises(store.StoreError):
+            self.live.initialize_hot(full, 'hot-production-init')
+        self.assertEqual(self.api.patch_count, 0)
+        self.approve = True
+        self.live.initialize_hot(full, 'hot-production-init')
+        self.assertEqual(self.approvals[-1][3:5], ('initialize-hot', full.head))
 
     def test_exact_seed_replay_and_hot_restart(self):
         self.api.lose_response = True
@@ -920,6 +958,10 @@ class ProductionTests(unittest.TestCase):
         approval, observation = inputs(c.V2_DRAINING)
         with self.assertRaises(b.AdmissionError):
             instance(False).transition_cutover(c.V2_DRAINING, approval, observation)
+        self.approve = False
+        with self.assertRaises(store.StoreError):
+            instance().transition_cutover(c.V2_DRAINING, approval, observation)
+        self.approve = True
         self.api.lose_response = True
         self.assertTrue(instance().transition_cutover(c.V2_DRAINING, approval, observation).replayed)
         with self.assertRaises(b.AdmissionError):
