@@ -394,6 +394,57 @@ class Broker:
             executor.send(command)
             return {"attempted": True, "settled": False, "intent": intent}
 
+    def worker_context(self, token, payload):
+        """Read the current principal's own effective lease and durable context.
+
+        Empty payload resumes the principal's existing run, never acquires.
+        An explicit task/run/fence verifies the caller's expected lease.
+        Snapshot metadata is pinned; it is not authorization for later writes.
+        """
+        principal = self._credentials.authenticate(token)
+        require(not principal.read_only and not principal.maintenance and principal.roles,
+                "worker principal required")
+        require(type(payload) is dict, "invalid context request")
+        if payload:
+            fields(payload, ("task", "run_id", "fence"))
+        snap = self._read()
+        phase = model.dispatch_phase(snap.state)
+        require(self._hot and phase is not None, "managed dispatch required")
+        now = self._now(snap)
+        effective = model.sweep(snap.state, now)
+        result = {"head": snap.head, "durable_revision": snap.state["revision"],
+                  "effective_at": now, "dispatch": copy.deepcopy(snap.state["dispatch"]),
+                  "publication_pending": self._pending(snap) is not None}
+        if not payload:
+            runs = [(rid, r) for rid, r in effective["runs"].items()
+                    if rid.startswith(run_prefix(principal)) and r["status"] == "IN_PROGRESS"]
+            require(len(runs) <= 1, "ambiguous worker lease")
+            if not runs:
+                return {**result, "idle": True}
+            rid, run = runs[0]
+            payload = {"task": run["task"], "run_id": rid, "fence": run["fence"]}
+        task, run_id, fence = self._owned(effective, principal, payload)
+        require(model.dispatch_allowed(effective, "renew"), "dispatch frozen")
+        row, run = model.active(effective, task, run_id, fence)
+        page = self._store.hot_task_history(snap, task, limit=10)
+        # Scope and checkpoint are durable reviewed task data. Avoid exposing
+        # arbitrary artifact records, other workers' receipts or credentials.
+        result.update({"idle": False, "lease": {"task": task, "run_id": run_id,
+                       "fence": fence, "expires": run["expires"], "active": True},
+                       "task": copy.deepcopy(row),
+                       "dependencies": {key: effective["tasks"][key]["status"]
+                                        for key in row["dependencies"]},
+                       "history": [{k: event[k] for k in ("sequence", "kind", "revision",
+                                                           "operation", "clock", "source_commit")}
+                                   for event in page["events"]],
+                       "history_count": page["event_count"]})
+        if task == model.MANAGER:
+            result["queue"] = {key: copy.deepcopy(value)
+                               for key, value in effective["tasks"].items()}
+            result["holds"] = copy.deepcopy(effective["holds"])
+            result["oversight"] = copy.deepcopy(effective["oversight"])
+        return result
+
     def transition_cutover(self, target, approval, observation):
         """Host-only disposable rehearsal, not a worker request or production grant.
 
@@ -428,7 +479,7 @@ class Broker:
             return self._store.publish_hot(snap, "cutover-" + fingerprint, fingerprint,
                                            lambda state, cold_exists: proposed)
 
-    def request(self, token, request_id, action, payload):
+    def request(self, token, request_id, action, payload, *, require_managed=False):
         """Authenticate, validate, transition and persist metadata; never source IO."""
         principal = self._credentials.authenticate(token)
         require(not principal.read_only, "read-only principal cannot mutate")
@@ -443,6 +494,8 @@ class Broker:
         with self._lock:
             snap = self._read()
             current = snap.state
+            require(not require_managed or (self._hot and model.dispatch_phase(current) is not None),
+                    "managed dispatch required")
             now = self._now(snap)
             if self._hot:
                 prior = self._lookup(snap, "request", prefix)
@@ -868,3 +921,69 @@ class OperatorReadEndpoint:
         page = self._broker.hot_history(token, self._project, parts[2],
                                         limit=limit, cursor=values.get("cursor"))
         return self._reply(200, _operator_history(page, hot=True, wire_version=wire_version))
+
+
+_WORKER_BODY_LIMIT = 64 * 1024
+_WORKER_ACTIONS = frozenset(("acquire", "renew", "finish", "manager_pass", "context"))
+
+
+class WorkerEndpoint:
+    """Project-bound authenticated worker RPC seam; no listener or credentials.
+
+    A trusted host must enforce verified TLS, framing/header limits, deadlines,
+    per-worker credential provisioning and rate limits. The broker alone owns
+    the store and admission logic. No maintenance, publication, activation or
+    arbitrary GitHub method is exposed. Only managed hot queues are accepted.
+    """
+
+    def __init__(self, project, broker):
+        require(type(project) is str and _READ_PROJECT.fullmatch(project),
+                "invalid worker endpoint project")
+        require(isinstance(broker, Broker) and broker._hot, "hot broker required")
+        self._target = "/v3/projects/" + project + "/worker-v1"
+        self._broker = broker
+
+    def handle(self, method, target, authorization, body):
+        reply = OperatorReadEndpoint._reply
+        def error(code, message):
+            return reply(code, {"error": message})
+        if method != "POST":
+            return error(405, "method not allowed")
+        if type(target) is not str or target != self._target:
+            return error(404, "not found")
+        if (type(authorization) is not str or len(authorization) > 519
+                or not authorization.startswith("Bearer ")):
+            return error(401, "authentication required")
+        token = authorization[7:]
+        try:
+            principal = self._broker._credentials.authenticate(token)
+        except AdmissionError:
+            return error(401, "authentication required")
+        if principal.read_only or principal.maintenance or not principal.roles:
+            return error(403, "worker principal required")
+        if type(body) is not bytes or len(body) > _WORKER_BODY_LIMIT:
+            return error(413, "invalid request size")
+        try:
+            request = storage.decode(body.decode("utf-8", errors="strict"))
+            fields(request, ("request_id", "action", "payload"))
+            model.ident(request["request_id"])
+            action = request["action"]
+            require(type(action) is str and action in _WORKER_ACTIONS, "unsupported action")
+            require(type(request["payload"]) is dict, "invalid payload")
+        except (AdmissionError, model.LeaseError, storage.StoreError, UnicodeError):
+            return error(400, "invalid request")
+        try:
+            if action == "context":
+                result = self._broker.worker_context(token, request["payload"])
+            else:
+                result = self._broker.request(token, request["request_id"], action,
+                                              request["payload"], require_managed=True)
+            return reply(200, result)
+        except storage.UncertainWrite:
+            return error(503, "outcome uncertain; reconcile original request")
+        except storage.Conflict:
+            return error(409, "snapshot changed; reread before retry")
+        except (AdmissionError, model.LeaseError):
+            return error(403, "request denied")
+        except Exception:
+            return error(503, "response unavailable; reconcile before retry")
