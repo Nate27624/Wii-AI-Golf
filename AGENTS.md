@@ -1,6 +1,8 @@
 # Wii AI Golf — authoritative V2 agent operating contract
 
-**Start here:** [V2 navigation](docs/v2-navigation.md) → [agent charter](docs/v2-agent-charter.md) → [evidence gates](docs/v2-evidence-gates.md) → [agent continuity / succession](docs/v2-agent-continuity.md) → root [`merging.md`](merging.md). These are the only authoritative V2 onboarding/ownership/merge procedures. Verify live main, actual CI, current GitHub CLAIM/HANDOFF and overlapping PRs before interpreting any dated document as current.
+**FIRST ACTION — LocalOps / Work Queue ownership.** On every new chat and every CONTINUE, read the current [ONBOARDING.md](ONBOARDING.md) and verify the authoritative dispatch mode and task ownership. **No substantive work without a verified claim.** This includes independent reviews, research, edits and local requests; only entry/ownership checks and assignment or recovery requests precede a claim. After V3 activation, authenticate to the approved broker, atomically acquire or verify an active task/run/fence, and recover the durable checkpoint. Until explicit cutover, use the live V2 roster and CLAIM; a read-only console, prior chat, GitHub login or synthetic acceptance is not a lease. If no task is assigned, request one; if the designated manager is unavailable, use the [manager recovery procedure](docs/v2-agent-continuity.md#manager-recovery-no-permanent-chat-owner) rather than wait indefinitely or perform unassigned work. Never treat an old manager name as a V3 lock. LocalOps-first coordination is mandatory; actual private Windows execution is optional and separately authorized.
+
+**Start here:** [V2 navigation](docs/v2-navigation.md) → [agent charter](docs/v2-agent-charter.md) → [evidence gates](docs/v2-evidence-gates.md) → [agent continuity / succession](docs/v2-agent-continuity.md) → root [`merging.md`](merging.md). These and the first-action gate above are the authoritative V2 onboarding/ownership/merge procedures. Verify live main, actual CI, current GitHub CLAIM/HANDOFF and overlapping PRs before interpreting any dated document as current.
 
 **Precedence:** root `merging.md` controls merging; `docs/v2-agent-charter.md` controls S000–S005 role boundaries; `docs/v2-agent-continuity.md` controls CONTINUE/HANDOFF; the operator must separately authorize any live game action. Historical workflow documentation in [the archived AGENTS snapshot](docs/archive/AGENTS-pre-v2-20261029.md) and [README snapshot](docs/archive/README-pre-v2-20261029.md) is *not* an active order. It preserves prior GUI/launcher requirements and research context; do not resurrect obsolete implementations from it.
 
@@ -28,7 +30,7 @@ continue only independently verified prior claims. See
 
 ## Adaptive task selection
 
-Before a NEW agent begins, check the newest manager `[S000-manager] ASSIGNMENT ROSTER V2` AND the advisory `[S000-manager] PRIORITY BOARD V2` on [coordination PR #320](https://github.com/Nate27624/Wii-AI-Golf/pull/320), fresh `main`, live issue CLAIM/HANDOFF notes, and overlapping open PRs. The priority board is NOT an assignment. Only the S000 Manager issues a unique role/instance, task, owner thread and bounded file scope in the assignment roster. New agents without a matching roster entry request allocation on #320 and PARK; never self-assign competing code. Use `python scripts/agent_init.py --mode suggest --live` as an optional read-only CLI if authenticated `gh` exists. For the SAME chat, `--mode continue --role ROLE --instance EXISTING --live` retains identity, finishes the existing claim first, then requests a new exclusive manager assignment rather than selecting from the priority board. If live data are unavailable, abstain rather than invent a current priority or approval. See [dynamic workflow](docs/v2-agent-continuity.md).
+Before a NEW agent begins, check the newest manager `[S000-manager] ASSIGNMENT ROSTER V2` AND the advisory `[S000-manager] PRIORITY BOARD V2` on [coordination PR #320](https://github.com/Nate27624/Wii-AI-Golf/pull/320), fresh `main`, live issue CLAIM/HANDOFF notes, and overlapping open PRs. The priority board is NOT an assignment. Only the S000 Manager issues a unique role/instance, task, owner thread and bounded file scope in the assignment roster. New agents without a matching roster entry request allocation on #320 and PARK if the manager is available; otherwise escalate through manager recovery. Never self-assign competing code. Use `python scripts/agent_init.py --mode suggest --live` as an optional read-only CLI if authenticated `gh` exists. For the SAME chat, `--mode continue --role ROLE --instance EXISTING --live` retains identity, finishes the existing claim first, then requests a new exclusive manager assignment rather than selecting from the priority board. If live data are unavailable, abstain rather than invent a current priority or approval. See [dynamic workflow](docs/v2-agent-continuity.md).
 
 ## Required agent procedure
 
@@ -53,12 +55,12 @@ Before a NEW agent begins, check the newest manager `[S000-manager] ASSIGNMENT R
 - V2 agent work is **CLI-first**; the canonical public CLI is `scripts/golf.py` and research orchestration is `scripts/research_cli.py`. Historical Lab/GUI implementations may be retained for provenance but are not a new V2 development requirement. Avoid new parallel interfaces.
 - Source auditing may use existing private original captures locally only with approved, pinned, read-only scripts and original SHA/revision/identity gates. Do not ask for repeated bank captures when preserved evidence answers the question. No unstated local scripts, source rewrites or auto uploads.
 
-## Optional PRIVATE LocalOps v2 — agent-to-Windows commands
+## Optional private Windows execution via LocalOps v2
 
 For **manager-assigned, in-scope** local source checks, read
 [`docs/v2-localops-agent-guide.md`](docs/v2-localops-agent-guide.md)
 before creating any local command request. LocalOps v2 is an **optional
-transport**, not a new agent role, assignment, source reader, launcher,
+transport for private Windows execution**, not an exception to the mandatory Work Queue entry gate or a new agent role, assignment, source reader, launcher,
 or permission boundary. The existing GitHub connector can create a
 strict `[LOCALOPS-v2]` issue **only** in the separate PRIVATE
 `Nate27624/Wii-AI-Golf-LocalOps` mailbox, then read the structured
