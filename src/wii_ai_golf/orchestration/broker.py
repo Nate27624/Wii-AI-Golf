@@ -102,11 +102,16 @@ def run_for(principal, request_id):
     return run_prefix(principal) + digest(["acquire", request_id])
 
 
-def operation_for(principal, request_id, action, payload):
+def operation_for(principal, request_id, action, payload, expected_epoch=None):
     # Full payload digest, with a separate durable key prefix for detecting
     # conflicting request-ID reuse. IDs fit the model's 128-character bound.
     prefix = "op-" + digest([principal.identity, request_id])[:32] + "-"
-    return prefix, prefix + digest([action, payload])
+    fingerprint = [action, payload] if expected_epoch is None else [action, payload, expected_epoch]
+    return prefix, prefix + digest(fingerprint)
+
+
+def valid_worker_epoch(value):
+    return type(value) is int and 0 < value < 2**63 and value % 2 == 1
 
 
 def fields(payload, required, optional=()):
@@ -394,7 +399,7 @@ class Broker:
             executor.send(command)
             return {"attempted": True, "settled": False, "intent": intent}
 
-    def worker_receipt(self, token, request_id, action, payload):
+    def worker_receipt(self, token, request_id, action, payload, *, expected_epoch=None):
         """Reconcile an uncertain worker operation without creating a new one.
 
         A missing receipt is only a negative observation at the pinned head,
@@ -407,7 +412,8 @@ class Broker:
         require(type(action) is str and action in _WORKER_MUTATIONS,
                 "unsupported receipt action")
         require(type(payload) is dict, "invalid receipt payload")
-        prefix, op = operation_for(principal, request_id, action, copy.deepcopy(payload))
+        require(expected_epoch is None or valid_worker_epoch(expected_epoch), "invalid epoch")
+        prefix, op = operation_for(principal, request_id, action, copy.deepcopy(payload), expected_epoch)
         snap = self._read()
         require(self._hot and model.dispatch_phase(snap.state) is not None,
                 "managed dispatch required")
@@ -420,7 +426,7 @@ class Broker:
         return {"found": True, **self._response(snap, principal, request_id,
                                                 action, op, True, now)}
 
-    def worker_context(self, token, payload):
+    def worker_context(self, token, payload, *, expected_epoch=None):
         """Read the current principal's own effective lease and durable context.
 
         Empty payload resumes the principal's existing run, never acquires.
@@ -436,6 +442,8 @@ class Broker:
         snap = self._read()
         phase = model.dispatch_phase(snap.state)
         require(self._hot and phase is not None, "managed dispatch required")
+        require(expected_epoch is None or (valid_worker_epoch(expected_epoch)
+                and phase.epoch == expected_epoch), "dispatch epoch mismatch")
         now = self._now(snap)
         effective = model.sweep(snap.state, now)
         result = {"head": snap.head, "durable_revision": snap.state["revision"],
@@ -507,7 +515,8 @@ class Broker:
             return self._store.publish_hot(snap, "cutover-" + fingerprint, fingerprint,
                                            lambda state, cold_exists: proposed)
 
-    def request(self, token, request_id, action, payload, *, require_managed=False):
+    def request(self, token, request_id, action, payload, *, require_managed=False,
+                expected_epoch=None):
         """Authenticate, validate, transition and persist metadata; never source IO."""
         principal = self._credentials.authenticate(token)
         require(not principal.read_only, "read-only principal cannot mutate")
@@ -518,7 +527,9 @@ class Broker:
         require(type(payload) is dict, "invalid request")
         # Snapshot input prevents callback or caller mutation during admission.
         payload = copy.deepcopy(payload)
-        prefix, op = operation_for(principal, request_id, action, payload)
+        require(expected_epoch is None or (valid_worker_epoch(expected_epoch)
+                and require_managed), "invalid epoch")
+        prefix, op = operation_for(principal, request_id, action, payload, expected_epoch)
         with self._lock:
             snap = self._read()
             current = snap.state
@@ -541,6 +552,11 @@ class Broker:
                 # A receipt is historical, not a fresh grant. Authentication
                 # still applies; replay does not renew an expired lease.
                 return self._response(snap, principal, request_id, action, op, True, now)
+            # Check the same pinned state used by publish_hot CAS, never a
+            # separate preflight. Historical receipts above remain readable.
+            if expected_epoch is not None:
+                require(model.dispatch_phase(current).epoch == expected_epoch,
+                        "dispatch epoch mismatch")
             require(model.dispatch_allowed(current, action), "dispatch frozen")
             pending = self._pending(snap)
             require(pending is None or action == "resolve_publication",
@@ -682,7 +698,8 @@ class Broker:
                 # The authorized proposal is pinned to snap; publish_hot checks
                 # equality of that root and uses a non-forced ref CAS.
                 receipt = self._store.publish_hot(
-                    snap, op, digest([principal.identity, request_id, action, payload]),
+                    snap, op, digest([principal.identity, request_id, action, payload]
+                                     + ([] if expected_epoch is None else [expected_epoch])),
                     lambda state, cold_exists: proposed,
                     artifact=artifact, publication=publication)
             else:
@@ -965,11 +982,13 @@ class WorkerEndpoint:
     arbitrary GitHub method is exposed. Only managed hot queues are accepted.
     """
 
-    def __init__(self, project, broker):
+    def __init__(self, project, broker, *, wire_version=1):
         require(type(project) is str and _READ_PROJECT.fullmatch(project),
                 "invalid worker endpoint project")
+        require(type(wire_version) is int and wire_version in (1, 2), "invalid worker wire")
+        self._wire_version = wire_version
         require(isinstance(broker, Broker) and broker._hot, "hot broker required")
-        self._target = "/v3/projects/" + project + "/worker-v1"
+        self._target = "/v3/projects/" + project + "/worker-v" + str(wire_version)
         self._broker = broker
 
     def handle(self, method, target, authorization, body):
@@ -994,7 +1013,13 @@ class WorkerEndpoint:
             return error(413, "invalid request size")
         try:
             request = storage.decode(body.decode("utf-8", errors="strict"))
-            fields(request, ("request_id", "action", "payload"))
+            required = ("request_id", "action", "payload")
+            if self._wire_version == 2:
+                required += ("expected_epoch",)
+            fields(request, required)
+            epoch = request.get("expected_epoch")
+            if self._wire_version == 2:
+                require(valid_worker_epoch(epoch), "invalid epoch")
             model.ident(request["request_id"])
             action = request["action"]
             require(type(action) is str and action in _WORKER_ACTIONS, "unsupported action")
@@ -1003,15 +1028,17 @@ class WorkerEndpoint:
             return error(400, "invalid request")
         try:
             if action == "context":
-                result = self._broker.worker_context(token, request["payload"])
+                result = self._broker.worker_context(token, request["payload"], expected_epoch=epoch)
             elif action == "receipt":
                 fields(request["payload"], ("action", "payload"))
                 result = self._broker.worker_receipt(token, request["request_id"],
                                                      request["payload"]["action"],
-                                                     request["payload"]["payload"])
+                                                     request["payload"]["payload"],
+                                                     expected_epoch=epoch)
             else:
                 result = self._broker.request(token, request["request_id"], action,
-                                              request["payload"], require_managed=True)
+                                              request["payload"], require_managed=True,
+                                              expected_epoch=epoch)
             return reply(200, result)
         except storage.UncertainWrite:
             return error(503, "outcome uncertain; reconcile original request")
