@@ -28,12 +28,12 @@ All 22 historical reservations should remain **RETAIN** for now. A potential fut
 | S005 operator pause | #6 | RETAIN; censored outcome is not measured carry. |
 | V3 cutover integration | merged #493 (ab35bb31) | RETAIN; no worker edits to shared broker/state or change of production mode. |
 | V3 lease core | merged #490 (838c3699) | RETAIN; no independent changes to broker/store/ledger contracts. |
-| V3 shadow import | #489 closed without merge; #490 merged | RETAIN; source exists on baseline; establish exact stacked ancestry before considering disposition. |
+| V3 shadow import | #489 closed as constituent of merged #490 | RETAIN; exact #489 head is an ancestor of current main; historical holds remain in force. |
 | V3 knowledge | #492 merged (458785e2) | RETAIN; onboarding changes require a separately assigned nonoverlapping scope. |
 
 ## Verified source and review limits
 
-GitHub pull-request metadata confirms the merges named above. #483 and #484 remain open drafts, and their respective proposed audit scripts are absent on the pinned baseline. The baseline contains the shadow import, cutover, airborne, first-contact and parity-oracle modules. The exact ancestry of #489's changes and every historical file/CI result were not independently revalidated; source presence does not establish equivalence, acceptance, or private execution. No private archive, local runner, historical mailbox or live game was accessed.
+GitHub pull-request metadata confirms the merges named above. #483 and #484 remain open drafts, and their respective proposed audit scripts are absent on the pinned baseline. The baseline contains the shadow import, cutover, airborne, first-contact and parity-oracle modules. Subsequent exact-head ancestry and CI observations are recorded below. Not every historical file or CI job step has been independently revalidated; source presence does not establish equivalence, acceptance, or private execution. No private archive, local runner, historical mailbox or live game was accessed.
 
 For the two candidate transfers, verify current main, exact path equality, open PR file manifests, reviewed dependency closure, prior action/approval/result identity, unresolved or uncertain effects, source provenance and fresh owner eligibility. Maintain fail-closed abstention; the drafts are not merge-ready. A historical pause remains a pause unless the operator explicitly changes it.
 
@@ -41,8 +41,33 @@ For the two candidate transfers, verify current main, exact path equality, open 
 
 At the pinned source, `state.activate_shadow` requires a complete disposition map, permits only RETAIN or TRANSFER, and transfers only an exactly matching historical hold to a BLOCKED task opened by the same plan. Dependencies must already be CLOSED; overlap and unmatched transfers reject. `state.propose_cutover` allows a plan only for activation and checks its digest against the trusted observation manifest and operator approval. An ordinary manager pass is not an arbitrary hold-release operation. No RELEASE action exists in this contract.
 
-For an already-active system, this is a gap, not a reason to roll back or repeat activation. Keep all reservations until an operator-approved, reviewed active-state reconciliation transition is available. The manager should propose a bounded change with complete hold disposition, immutable reconciliation evidence, explicit effect settlement, current revision CAS, current goal/phase and owner checks, and atomic transfer plus history recording. Never edit the durable ref directly or reuse a stale activation approval. Completed work can remain retained; any future release semantics require a separate approved implementation and proof that no unreviewed effect or overlapping scope is exposed.
+For an already-active system, merged [#502](https://github.com/Nate27624/Wii-AI-Golf/pull/502) now provides a reviewed host-only one-hold transfer transition. It is separately authorized, not an ordinary worker or manager action. The host must independently establish settled external effects, paused admission/writers, no effective live leases or pending publication, exact repository/ref/head/goal and plan identity, closed dependencies, exact paths/resources and absence of conflicting ownership. The store recomputes the proposal, checks independent authorization, commits using nonforced CAS, indexes audit evidence and supports matching durable receipt replay. These requirements are not satisfied by this review. Keep all reservations; never edit the durable ref directly or reuse a stale activation approval. Completed work can remain retained; any future release semantics require a separate approved implementation and proof that no unreviewed effect or overlapping scope is exposed.
 
 Required offline negative cases: missing disposition, unknown hold, nonmatching paths/resources, stale revision or fence, wrong dispatch epoch/goal, unclosed dependency, unresolved effect, competing task or hold, parked/closed task transfer, unauthorized release, lost response and duplicate request. Positive case: exact independently authorized transfer updates reservation, task status and history once, with all other reservations and goals preserved. Use synthetic state only; no production experiments.
 
-**Review outcome:** all 22 RETAIN; zero transfers or releases authorized. Candidate sequencing: resolve the two draft audits and effect/overlap reviews before considering new allocations; obtain reviewed active-state reconciliation capability before any hold mutation. No live research or training permission follows from this document.
+**Review outcome:** all 22 RETAIN; zero transfers or releases authorized. Candidate sequencing: resolve the two draft audits and effect/overlap reviews before considering new allocations; verify the separately authorized host and all external-effect and writer-settlement gates before any hold mutation. No live research or training permission follows from this document.
+
+
+## Subsequent source-only verification (2026-12-05)
+
+Public main reviewed at `8f6bf02400a48114a8e8e85b8137334619c39ca1` (merge of #502). The GitHub comparison of #489's exact head `5d7e13d1685fa335075fe4950d41542bc84610be` against main reported that main was 94 commits ahead, zero behind, with that exact head as merge base. The constituent stack therefore survives in main; the closed child PR is not evidence of discarded work.
+
+Exact-head pull-request workflow conclusions returned by GitHub (success for each listed run; individual job steps were not exhaustively re-read):
+
+| PR | Workflow run IDs |
+| --- | --- |
+| #475 | 44982729152 |
+| #476 | 45012461874 |
+| #477 | 45012093920 |
+| #478 | 45013786610, 45013786529 |
+| #481 | 45015093461, 45015093403 |
+| #482 | 45015903524 |
+| #489 | 45481867085, 45481867199, 45481866961, 45481867108 |
+| #490 | 45506223550, 45506223500, 45506223563, 45506223494 |
+| #492 | 47557216838, 47557216813, 47557216924 |
+| #493 | 47563115094, 47563115035, 47563115133 |
+| #502 | 47583386666, 47583386734, 47583386685 |
+
+For both conditional candidates #483 and #484, the observed PR file manifests contain only the respective study, audit script and test file. The fourth historical reservation is a dedicated offline workflow; its absence from the current PR diff does not prove that the reservation is unnecessary, that its historical effects are settled, or that a three-path transfer would meet the exact-scope contract. These two candidates are disjoint from one another and from this review's single document. A comprehensive current open-PR overlap scan, exact fourth-path provenance and independent effect settlement remain outstanding. No new allocation or transfer is recommended yet.
+
+**Current disposition: RETAIN all 22.** The existence of #502 removes the source-capability gap, not the authorization or external-evidence gap. No live transition, private effect inspection, research resumption or release is requested.
