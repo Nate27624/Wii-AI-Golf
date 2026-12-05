@@ -434,6 +434,46 @@ class HotBrokerTests(unittest.TestCase):
             self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
         self.reopen()
 
+    def test_managed_read_v4_is_explicit_and_read_only(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.activate_worker_queue()
+        self.broker._history_cursor_key = b"k" * 32
+        endpoint = b.OperatorReadEndpoint("wii-golf", self.broker)
+        root = "/v3/projects/wii-golf"
+        auth = "Bearer " + self.tokens["r"]
+        def read(path, authorization=auth):
+            code, _, raw = endpoint.handle("GET", root + path, authorization)
+            return code, json.loads(raw)
+        patches = self.api.patch_count
+        for path in ("/status", "/read-v2/status", "/read-v3/status",
+                     "/read-v3/capacity", "/read-v3/tasks/S000-MANAGER/history"):
+            self.assertEqual(read(path)[0], 503)
+        code, status = read("/read-v4/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(status["dispatch"], {"phase": "V3_ACTIVE", "epoch": 1,
+                                               "new_work_frozen": False})
+        self.assertEqual(status["eligible"], [])
+        self.assertFalse(status["manager_authorized"])
+        code, capacity = read("/read-v4/capacity")
+        self.assertEqual(code, 200)
+        self.assertEqual(capacity["wire_version"], 4)
+        self.assertEqual(capacity["dispatch"], status["dispatch"])
+        code, history = read("/read-v4/tasks/S000-MANAGER/history")
+        self.assertEqual(code, 200)
+        changed = [e for e in history["events"] if e["kind"] == "dispatch_changed"]
+        self.assertTrue(changed)
+        self.assertNotIn("manifest", json.dumps(changed))
+        self.assertEqual(read("/read-v4/status", "Bearer " + self.tokens["a"])[0], 403)
+        self.assertEqual(self.api.patch_count, patches)
+        self.broker = self.cutover_broker()
+        self.broker.transition_cutover(c.V3_DRAINING, *self.cutover_inputs(
+            c.V3_DRAINING, v3_dispatch_revoked=False))
+        endpoint = b.OperatorReadEndpoint("wii-golf", self.broker)
+        code, status = read("/read-v4/status")
+        self.assertEqual(code, 200)
+        self.assertTrue(status["dispatch"]["new_work_frozen"])
+        self.assertFalse(status["queue_frozen"])
+
     def worker_v2(self, who, action, request_id, epoch, payload=None):
         endpoint = b.WorkerEndpoint("wii-golf", self.broker, wire_version=2)
         code, _, raw = endpoint.handle(
