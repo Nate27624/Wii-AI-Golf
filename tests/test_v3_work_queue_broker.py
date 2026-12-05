@@ -469,6 +469,36 @@ class HotBrokerTests(unittest.TestCase):
         self.assertFalse(replay["lease"]["active"])
         self.assertEqual(patches, self.api.patch_count)
 
+    def test_worker_receipt_reconciles_without_issuing_new_work(self):
+        self.activate_worker_queue()
+        payload = {"action": "acquire", "payload": {}}
+        patches = self.api.patch_count
+        code, missing = self.worker_endpoint_request("a", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertFalse(missing["found"])
+        self.assertEqual(self.api.patch_count, patches)
+        code, claim = self.worker_endpoint_request("a", "acquire", "claim-id")
+        self.assertEqual(code, 200)
+        self.reopen()
+        patches = self.api.patch_count
+        code, receipt = self.worker_endpoint_request("a", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertTrue(receipt["found"])
+        self.assertTrue(receipt["replayed"])
+        self.assertEqual(receipt["lease"], claim["lease"])
+        code, other = self.worker_endpoint_request("b", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertFalse(other["found"])
+        self.assertEqual(self.worker_endpoint_request(
+            "a", "receipt", "claim-id", {"action": "acquire", "payload": {"changed": True}})[0], 403)
+        self.assertEqual(self.worker_endpoint_request(
+            "a", "receipt", "claim-id", {"action": "sweep", "payload": {}})[0], 403)
+        self.now = claim["lease"]["expires"]
+        code, expired = self.worker_endpoint_request("a", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertFalse(expired["lease"]["active"])
+        self.assertEqual(self.api.patch_count, patches)
+
     def test_worker_endpoint_denies_legacy_frozen_and_maintenance(self):
         from wii_ai_golf.orchestration import cutover as c
         patches = self.api.patch_count
