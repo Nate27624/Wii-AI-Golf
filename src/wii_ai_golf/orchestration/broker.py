@@ -335,6 +335,8 @@ class Broker:
     def cancel_publication_dispatch(self, token, intent):
         """Host-only irreversible pre-send cancellation; not queue settlement."""
         principal = self._credentials.authenticate(token)
+        require(getattr(self._store, "branch", None) != storage.STATE_REF,
+                "production worker and effect admission disabled")
         require(principal.maintenance and not principal.read_only,
                 "publication cancellation not authorized")
         model.ident(intent)
@@ -361,6 +363,8 @@ class Broker:
         A transport return does not settle the intent or thaw the queue.
         """
         principal = self._credentials.authenticate(token)
+        require(getattr(self._store, "branch", None) != storage.STATE_REF,
+                "production worker and effect admission disabled")
         require(principal.maintenance and not principal.read_only,
                 "publication dispatch not authorized")
         model.ident(intent)
@@ -417,6 +421,8 @@ class Broker:
         not proof that a concurrent or in-flight operation cannot commit.
         """
         principal = self._credentials.authenticate(token)
+        require(getattr(self._store, "branch", None) != storage.STATE_REF,
+                "production worker and effect admission disabled")
         require(not principal.read_only and not principal.maintenance and principal.roles,
                 "worker principal required")
         model.ident(request_id)
@@ -445,6 +451,8 @@ class Broker:
         Snapshot metadata is pinned; it is not authorization for later writes.
         """
         principal = self._credentials.authenticate(token)
+        require(getattr(self._store, "branch", None) != storage.STATE_REF,
+                "production worker and effect admission disabled")
         require(not principal.read_only and not principal.maintenance and principal.roles,
                 "worker principal required")
         require(type(payload) is dict, "invalid context request")
