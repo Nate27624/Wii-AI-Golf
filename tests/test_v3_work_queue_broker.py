@@ -509,6 +509,54 @@ class HotBrokerTests(unittest.TestCase):
             self.assertNotIn(self.tokens["a"].encode(), output)
         self.assertEqual(self.api.patch_count, patches)
 
+    def test_shadow_activation_transfers_only_reviewed_holds(self):
+        from wii_ai_golf.orchestration import cutover as c
+        from dataclasses import replace
+        self.api = FakeGit()
+        self.store = storage.GitHubStore(self.api, "owner/repo", BRANCH)
+        seed = initial()
+        for row in seed["tasks"].values():
+            row["status"] = "BLOCKED"
+        seed["holds"] = { "V2-" + k: {"paths": row["paths"], "resources": row["resources"]}
+                          for k, row in seed["tasks"].items() if k != model.MANAGER}
+        self.store.bootstrap_test(BASE, seed, "shadow")
+        self.store.initialize_hot(self.store.read(), "hot-init")
+        self.broker = self.cutover_broker()
+        for phase in (c.V2_DRAINING, c.BOTH_FROZEN):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        plan = {"evidence_sha256": "e"*64,
+                "holds": {"V2-a": "TRANSFER", "V2-b": "RETAIN"},
+                "open": {"a": {"priority": 1, "dependencies": []}}}
+        approval, obs = self.cutover_inputs(c.V3_ACTIVE)
+        obs = replace(obs, manifest=model.activation_plan_digest(plan))
+        approval = replace(approval, manifest=obs.manifest)
+        patches = self.api.patch_count
+        with self.assertRaises(model.LeaseError):
+            self.broker.transition_cutover(c.V3_ACTIVE, approval, obs)
+        for modified in (
+                {**plan, "holds": {"V2-a": "TRANSFER"}},
+                {**plan, "holds": {"V2-a": "TRANSFER", "V2-b": "TRANSFER"}},
+                {**plan, "open": {"a": {"priority": 1, "dependencies": ["b"]}}}):
+            with self.assertRaises(model.LeaseError):
+                self.broker.transition_cutover(c.V3_ACTIVE, approval, obs, plan=modified)
+            pin = model.activation_plan_digest(modified)
+            with self.assertRaises(model.LeaseError):
+                self.broker.transition_cutover(c.V3_ACTIVE, replace(approval, manifest=pin),
+                                               replace(obs, manifest=pin), plan=modified)
+        self.assertEqual(self.api.patch_count, patches)
+        self.broker.transition_cutover(c.V3_ACTIVE, approval, obs, plan=plan)
+        self.reopen()
+        snap = self.store.read_hot()
+        self.assertEqual(snap.state["holds"], {"V2-b": seed["holds"]["V2-b"]})
+        self.assertEqual(snap.state["tasks"]["b"]["status"], "BLOCKED")
+        self.assertEqual(snap.state["tasks"]["a"]["priority"], 1)
+        self.assertEqual(self.claim("m", "manager-shadow")["task"], model.MANAGER)
+        self.assertEqual(self.claim("a", "worker-shadow")["task"], "a")
+        events = self.store.hot_task_history(snap, model.MANAGER, limit=50)["events"]
+        transferred = [e["data"] for e in events if e["kind"] == "holds_transferred"]
+        self.assertEqual(transferred, [{"removed": {"V2-a": seed["holds"]["V2-a"]},
+                                        "manifest": obs.manifest}])
+
     def test_cutover_persists_freeze_restart_and_reopens_only_after_activation(self):
         from wii_ai_golf.orchestration import cutover as c
         self.broker = self.cutover_broker()
