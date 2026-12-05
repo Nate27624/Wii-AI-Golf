@@ -642,6 +642,59 @@ class HotBrokerTests(unittest.TestCase):
             self.assertNotIn(self.tokens["a"].encode(), output)
         self.assertEqual(self.api.patch_count, patches)
 
+    def test_supervised_private_production_cutover_keeps_worker_effects_disabled(self):
+        from dataclasses import replace
+        from wii_ai_golf.orchestration import cutover as c
+        from test_v3_github_store import PrivateProductionGit, inert_seed
+        self.api = PrivateProductionGit()
+        pins = []
+        def authorize(*args):
+            pins.append(args)
+            return True
+        self.store = storage.GitHubStore(self.api, "owner/repo", storage.STATE_REF,
+            production_repository_id=123, production_authorizer=authorize)
+        self.store.bootstrap_production(BASE, inert_seed(), "prod-seed")
+        self.store.initialize_hot(self.store.read(), "hot-prod")
+        self.broker = self.cutover_broker()
+        self.broker.transition_cutover(c.V2_DRAINING, *self.cutover_inputs(c.V2_DRAINING))
+        count = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            self.broker.transition_cutover(c.BOTH_FROZEN, *self.cutover_inputs(
+                c.BOTH_FROZEN, v2_pending=None))
+        self.assertEqual(self.api.patch_count, count)
+        self.api.lose_response = True
+        receipt = self.broker.transition_cutover(c.BOTH_FROZEN,
+                                                *self.cutover_inputs(c.BOTH_FROZEN))
+        self.assertTrue(receipt.replayed)
+        plan = {"evidence_sha256": "e"*64,
+                "holds": {"V2-a": "RETAIN", "V2-b": "RETAIN"}, "open": {}}
+        approval, obs = self.cutover_inputs(c.V3_ACTIVE)
+        obs = replace(obs, manifest=model.activation_plan_digest(plan))
+        approval = replace(approval, manifest=obs.manifest)
+        self.broker.transition_cutover(c.V3_ACTIVE, approval, obs, plan=plan)
+        snap = self.store.read_hot()
+        self.assertEqual(model.dispatch_phase(snap.state).phase, c.V3_ACTIVE)
+        self.assertEqual(snap.state["holds"], inert_seed()["holds"])
+        self.assertEqual(snap.state["tasks"][model.MANAGER]["status"], "OPEN")
+        self.assertEqual(self.broker.status(self.tokens["m"])["eligible"], [])
+        count = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            self.req("m", "forbidden", "acquire")
+        with self.assertRaises(b.AdmissionError):
+            self.broker.worker_context(self.tokens["m"], {})
+        with self.assertRaises(b.AdmissionError):
+            self.broker.worker_receipt(self.tokens["m"], "forbidden", "acquire", {})
+        with self.assertRaises(b.AdmissionError):
+            self.broker.dispatch_publication(self.tokens["s"], "forbidden", None)
+        with self.assertRaises(b.AdmissionError):
+            self.broker.cancel_publication_dispatch(self.tokens["s"], "forbidden")
+        self.assertEqual(self.api.patch_count, count)
+        self.assertEqual([p[3] for p in pins],
+                         ["bootstrap", "initialize-hot", "cutover", "cutover", "cutover"])
+        for target in (c.V3_DRAINING, c.ROLLBACK_FROZEN, c.V2_ACTIVE):
+            self.broker.transition_cutover(target, *self.cutover_inputs(target))
+        self.assertEqual(model.dispatch_phase(self.store.read_hot().state).epoch, 2)
+
     def test_shadow_activation_transfers_only_reviewed_holds(self):
         from wii_ai_golf.orchestration import cutover as c
         from dataclasses import replace
