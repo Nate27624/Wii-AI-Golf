@@ -119,6 +119,9 @@ def fields(payload, required, optional=()):
             and set(payload) <= set(required) | set(optional), "invalid request fields")
 
 
+PRODUCTION_METADATA_ACTIONS = frozenset(("acquire", "renew", "finish", "manager_pass"))
+
+
 class Broker:
     """Host-side, synchronous metadata broker with a private store capability.
 
@@ -131,7 +134,7 @@ class Broker:
     """
     def __init__(self, store, credentials, *, clock=None, reviewer=None, inspector=None,
                  publication_observer=None, hot=False, history_cursor_key=None,
-                 cutover_authorizer=None):
+                 cutover_authorizer=None, production_metadata=False):
         require(type(hot) is bool, "invalid store mode")
         require(history_cursor_key is None or (type(history_cursor_key) is bytes
                 and 32 <= len(history_cursor_key) <= 128), "invalid cursor key")
@@ -140,6 +143,9 @@ class Broker:
         self._store = store
         self._production = getattr(store, "production_bound", False) is True
         require(not self._production or hot, "production requires managed hot store")
+        require(type(production_metadata) is bool and
+                (not production_metadata or self._production), "invalid production metadata mode")
+        self._production_metadata = production_metadata
         self._credentials = credentials
         self._clock = clock if clock is not None else lambda: int(time.time())
         self._reviewer = reviewer
@@ -177,7 +183,9 @@ class Broker:
         return sorted(principal.roles)
 
     def _candidates(self, current, principal, now):
-        if self._production or principal.read_only or not model.dispatch_allowed(current, "acquire"):
+        if ((self._production and not self._production_metadata) or principal.read_only
+                or (self._production and principal.maintenance)
+                or not model.dispatch_allowed(current, "acquire")):
             return []
         return [k for k in model.dispatch_candidates(current, self._roles(principal), now)
                 if k != model.MANAGER or principal.manager]
@@ -420,7 +428,9 @@ class Broker:
         not proof that a concurrent or in-flight operation cannot commit.
         """
         principal = self._credentials.authenticate(token)
-        require(not self._production, "production worker/effect admission not enabled")
+        if self._production:
+            require(self._production_metadata and action in PRODUCTION_METADATA_ACTIONS
+                    and valid_worker_epoch(expected_epoch), "production worker admission not enabled or unauthorized")
         require(not principal.read_only and not principal.maintenance and principal.roles,
                 "worker principal required")
         model.ident(request_id)
@@ -449,7 +459,8 @@ class Broker:
         Snapshot metadata is pinned; it is not authorization for later writes.
         """
         principal = self._credentials.authenticate(token)
-        require(not self._production, "production worker/effect admission not enabled")
+        if self._production:
+            require(self._production_metadata and valid_worker_epoch(expected_epoch), "production worker admission not enabled or unauthorized")
         require(not principal.read_only and not principal.maintenance and principal.roles,
                 "worker principal required")
         require(type(payload) is dict, "invalid context request")
@@ -538,7 +549,11 @@ class Broker:
                 expected_epoch=None):
         """Authenticate, validate, transition and persist metadata; never source IO."""
         principal = self._credentials.authenticate(token)
-        require(not self._production, "production worker admission not enabled")
+        if self._production:
+            require(self._production_metadata and action in PRODUCTION_METADATA_ACTIONS
+                    and require_managed is True and valid_worker_epoch(expected_epoch)
+                    and not principal.maintenance and principal.roles,
+                    "production worker admission not enabled or unauthorized")
         require(not principal.read_only, "read-only principal cannot mutate")
         model.ident(request_id)
         require(action in ("acquire", "renew", "finish", "manager_pass", "sweep", "accept_artifact",
@@ -555,6 +570,9 @@ class Broker:
             current = snap.state
             require(not require_managed or (self._hot and model.dispatch_phase(current) is not None),
                     "managed dispatch required")
+            if self._production:
+                require(model.dispatch_phase(current).epoch == expected_epoch,
+                        "dispatch epoch mismatch")
             now = self._now(snap)
             if self._hot:
                 prior = self._lookup(snap, "request", prefix)
@@ -714,7 +732,11 @@ class Broker:
             if action == "accept_artifact":
                 artifact = gateway.make_record(proposed, task, run_id, fence, now,
                                                payload["base"], payload["head"], changes)
-            if self._hot:
+            if self._production:
+                receipt = self._store.publish_production_metadata(
+                    snap, op, digest([principal.identity, request_id, action, payload, expected_epoch]),
+                    action, expected_epoch, proposed)
+            elif self._hot:
                 # The authorized proposal is pinned to snap; publish_hot checks
                 # equality of that root and uses a non-forced ref CAS.
                 receipt = self._store.publish_hot(
