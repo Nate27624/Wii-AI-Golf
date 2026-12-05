@@ -445,7 +445,7 @@ class Broker:
             result["oversight"] = copy.deepcopy(effective["oversight"])
         return result
 
-    def transition_cutover(self, target, approval, observation):
+    def transition_cutover(self, target, approval, observation, *, plan=None):
         """Host-only disposable rehearsal, not a worker request or production grant.
 
         The trusted authorizer verifies actual capability observations and
@@ -458,6 +458,7 @@ class Broker:
                 "host cutover authorization unavailable")
         require(type(approval) is cutover.Approval and type(observation) is cutover.Observation,
                 "verified host inputs required")
+        plan = copy.deepcopy(plan)
         with self._lock:
             snap = self._read()
             require(observation.head == snap.head and approval.head == snap.head,
@@ -467,15 +468,16 @@ class Broker:
             # The trusted callback is independent of ordinary worker/maintenance
             # roles. It must verify actual external freeze and revocation.
             require(self._cutover_authorizer(approval, observation, self._store.prefix,
-                                            self._store.branch, copy.deepcopy(snap)) is True,
+                                            self._store.branch, copy.deepcopy(snap),
+                                            copy.deepcopy(plan)) is True,
                     "operator cutover authorization denied")
             try:
                 proposed = model.propose_cutover(snap.state, target, approval,
-                                                  observation, self._now(snap))
+                                                  observation, self._now(snap), plan=plan)
             except cutover.CutoverError as exc:
                 raise AdmissionError("invalid cutover transition") from exc
             fingerprint = digest([self._store.prefix, self._store.branch, target,
-                                  asdict(approval), asdict(observation)])
+                                  asdict(approval), asdict(observation), plan])
             return self._store.publish_hot(snap, "cutover-" + fingerprint, fingerprint,
                                            lambda state, cold_exists: proposed)
 
