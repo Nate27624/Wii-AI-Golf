@@ -992,6 +992,66 @@ class ProductionTests(unittest.TestCase):
             instance().transition_cutover(target, *inputs(target))
         self.assertEqual(model.dispatch_phase(self.live.read_hot().state).epoch, 2)
 
+    def test_opt_in_production_metadata_lifecycle(self):
+        from wii_ai_golf.orchestration import cutover as c, broker as b
+        self.initialize()
+        token = "m" * 40
+        other = "s" * 40
+        credentials = b.Credentials([
+            (b.token_digest(token), b.Principal("manager", frozenset({"S000"}), manager=True)),
+            (b.token_digest(other), b.Principal("specialist", frozenset({"S000"}))),
+        ])
+        host = b.Broker(self.live, credentials, hot=True, clock=lambda: 1,
+                        cutover_authorizer=lambda *args: True,
+                        production_metadata=True, reviewer=lambda *args: True)
+        def advance(target, plan=None):
+            snap = self.live.read_hot()
+            phase = model.dispatch_phase(snap.state)
+            manifest = model.activation_plan_digest(plan) if plan else "e" * 64
+            a = c.Approval(phase.phase, target, phase.epoch, snap.head, self.binding.goal_sha, manifest)
+            o = c.Observation(snap.head, self.binding.goal_sha, manifest, 0, 0, 0, 0,
+                              True, True, True, True)
+            return host.transition_cutover(target, a, o, plan=plan)
+        def request(key, action, payload, who=token, epoch=1):
+            return host.request(who, key, action, payload, require_managed=True, expected_epoch=epoch)
+        with self.assertRaises(b.AdmissionError):
+            request("before", "acquire", {})
+        advance(c.V2_DRAINING)
+        advance(c.BOTH_FROZEN)
+        advance(c.V3_ACTIVE, {"evidence_sha256": "e" * 64,
+                              "holds": {"V2-a": "RETAIN", "V2-b": "RETAIN"}, "open": {}})
+        self.assertEqual(host.status(token)["eligible"], [model.MANAGER])
+        self.assertTrue(request("idle", "acquire", {}, other)["idle"])
+        before = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            host.request(token, "unmanaged", "acquire", {})
+        with self.assertRaises(b.AdmissionError):
+            request("stale", "acquire", {}, epoch=3)
+        with self.assertRaises(b.AdmissionError):
+            request("artifact", "accept_artifact", {})
+        self.approve = False
+        with self.assertRaises(store.StoreError):
+            request("denied", "acquire", {})
+        self.assertEqual(self.api.patch_count, before)
+        self.approve = True
+        result = request("claim", "acquire", {})
+        self.assertTrue(result["lease"]["active"])
+        self.assertTrue(request("claim", "acquire", {})["replayed"])
+        self.assertTrue(host.worker_receipt(token, "claim", "acquire", {}, expected_epoch=1)["found"])
+        ctx = host.worker_context(token, {}, expected_epoch=1)
+        self.assertEqual(ctx["lease"], result["lease"])
+        lease = {k: ctx["lease"][k] for k in ("task", "run_id", "fence")}
+        with self.assertRaises(b.AdmissionError):
+            request("foreign", "renew", lease, other)
+        request("renew", "renew", lease)
+        snap = self.live.read_hot()
+        request("pass", "manager_pass", {**lease, "observed_revision": snap.state["revision"],
+                                         "progress": progress()})
+        self.assertEqual(self.live.read_hot().state["tasks"][model.MANAGER]["status"], "OPEN")
+        self.assertEqual(self.live.read_hot().state["holds"], self.seed["holds"])
+        self.assertEqual(self.live.read_hot().state["dispatch"]["epoch"], 1)
+        self.assertTrue(any(row[3] == "metadata-acquire" for row in self.approvals))
+
     def test_foreign_existing_ref_is_not_replaced(self):
         self.api.created = True
         with self.assertRaises(store.StoreError):

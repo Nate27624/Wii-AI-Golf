@@ -1723,6 +1723,32 @@ class GitHubStore:
         return self._publish_hot(expected, operation, digest, transition,
                                  artifact=artifact, publication=publication)
 
+    def publish_production_metadata(self, expected, operation, digest, action, epoch, proposed):
+        """Trusted broker only: reviewed metadata CAS, never external effect admission.
+
+        The broker authenticates the principal and computes the proposal. The
+        host authorizer independently approves its exact head and state digest.
+        This interface is not a worker endpoint or a general publication grant.
+        """
+        self._verify_private()
+        check(isinstance(expected, HotSnapshot) and _REQUEST_OP.fullmatch(operation)
+              and action in ("acquire", "renew", "finish", "manager_pass"),
+              "production metadata operation required")
+        phase = model.dispatch_phase(expected.state)
+        check(phase is not None and type(epoch) is int and epoch > 0 and epoch % 2 == 1
+              and phase.epoch == epoch and model.dispatch_allowed(expected.state, action)
+              and expected.manifest["pending_intent"] is None, "production dispatch frozen or stale")
+        proposed = copy.deepcopy(proposed)
+        model.validate(proposed)
+        check(proposed["dispatch"] == expected.state["dispatch"]
+              and proposed["holds"] == expected.state["holds"]
+              and proposed["oversight"]["goal_sha"] == expected.state["oversight"]["goal_sha"]
+              == self._production.goal_sha
+              and proposed["revision"] == expected.state["revision"] + 1
+              and proposed["clock"] >= expected.state["clock"], "production metadata boundary")
+        self._production_approve("metadata-" + action, expected.head, operation, digest, proposed)
+        return self._publish_hot(expected, operation, digest, lambda state, cold_exists: proposed)
+
     def publish_production_cutover(self, expected, target, approval, observation,
                                    now, *, plan=None):
         """Only the host broker may call after independent cutover authorization.
