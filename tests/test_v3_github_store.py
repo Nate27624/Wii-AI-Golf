@@ -801,5 +801,152 @@ class PersistentHotTests(unittest.TestCase):
         self.assertEqual(self.api.patch_count, count)
 
 
+class ProductionGit(FakeGit):
+    """Synthetic private repository, exclusive non-forced ref creation."""
+    def __init__(self):
+        super().__init__()
+        self.branch = store.STATE_REF
+        self.created = False
+        self.create_count = 0
+        self.repository_id = 1234
+        self.visibility = "private"
+
+    def __call__(self, method, path, data=None):
+        if path == "/repos/owner/private":
+            assert method == "GET"
+            return {"id": self.repository_id, "full_name": "owner/private",
+                    "private": self.visibility == "private", "visibility": self.visibility}
+        assert path.startswith("/repos/owner/private/git/")
+        endpoint = path.split("/git/", 1)[1]
+        if method == "GET" and endpoint == "ref/heads/" + self.branch and not self.created:
+            raise store.HttpFailure(404)
+        if method == "POST" and endpoint == "refs":
+            with self.lock:
+                self.create_count += 1
+                assert data["ref"] == "refs/heads/" + self.branch
+                if self.created:
+                    raise store.HttpFailure(422)
+                if self.deny:
+                    raise store.HttpFailure(403)
+                assert data["sha"] in self.commits
+                self.head, self.created = data["sha"], True
+                if self.lose_response:
+                    self.lose_response = False
+                    raise store.StoreError("lost create response")
+                return self.ref(self.head)
+        return super().__call__(method, path, data)
+
+
+class ProductionTests(unittest.TestCase):
+    def setUp(self):
+        self.api = ProductionGit()
+        self.seed = initial()
+        for row in self.seed["tasks"].values():
+            row["status"] = "BLOCKED"
+        self.seed["holds"] = {
+            "V2-" + k: {"paths": row["paths"], "resources": row["resources"]}
+            for k, row in self.seed["tasks"].items() if k != model.MANAGER}
+        self.binding = store.ProductionBinding(
+            1234, BASE, "b" * 40, store.archive_digest(store.canonical(self.seed)))
+        self.live = self.reopen()
+
+    def reopen(self):
+        return store.GitHubStore(self.api, "owner/private", store.STATE_REF,
+                                 production=self.binding)
+
+    def initialize(self):
+        self.live.bootstrap_production(self.seed)
+        self.live.initialize_hot(self.live.read(), "hot-production-init")
+        return self.live.read_hot()
+
+    def test_binding_and_inert_seed_fail_closed(self):
+        from dataclasses import replace
+        with self.assertRaises(store.StoreError):
+            store.GitHubStore(self.api, "owner/private", BRANCH, production=self.binding)
+        with self.assertRaises(store.StoreError):
+            store.GitHubStore(self.api, "owner/private", store.STATE_REF,
+                              production=replace(self.binding, repository_id=999)).bootstrap_production(self.seed)
+        for visibility in ("public", "internal"):
+            self.api.visibility = visibility
+            with self.assertRaises(store.StoreError):
+                self.live.bootstrap_production(self.seed)
+        self.api.visibility = "private"
+        changed = copy.deepcopy(self.seed)
+        changed["tasks"]["a"]["priority"] = 99
+        with self.assertRaises(store.StoreError):
+            self.live.bootstrap_production(changed)
+        with self.assertRaises(store.StoreError):
+            self.live.bootstrap_test(BASE, self.seed, "test-seed")
+        self.assertEqual(self.api.create_count, 0)
+
+    def test_exact_seed_replay_and_hot_restart(self):
+        self.api.lose_response = True
+        seeded = self.live.bootstrap_production(self.seed)
+        self.assertTrue(seeded.replayed)
+        self.assertTrue(self.reopen().bootstrap_production(self.seed).replayed)
+        full = self.live.read()
+        self.live.initialize_hot(full, "hot-production-init")
+        from wii_ai_golf.orchestration import cutover as c
+        hot = self.reopen().read_hot()
+        self.assertEqual(model.dispatch_phase(hot.state), c.PhaseRecord())
+        self.assertEqual(hot.state["holds"], self.seed["holds"])
+        self.assertTrue(self.reopen().bootstrap_production(self.seed).replayed)
+        self.assertEqual(self.api.create_count, 1)
+        self.assertEqual(self.api.patch_count, 1)
+        self.assertTrue(self.reopen().initialize_hot(full, "hot-production-init").replayed)
+        with self.assertRaises(store.StoreError):
+            self.live.publish_hot(hot, "ordinary", "a"*64, lambda state, exists: state)
+        self.api.visibility = "public"
+        with self.assertRaises(store.StoreError):
+            self.live.read_hot()
+
+    def test_private_host_cutover_and_rollback_no_worker_or_effect(self):
+        from wii_ai_golf.orchestration import cutover as c, broker as b
+        self.initialize()
+        token = "x" * 40
+        credentials = b.Credentials([(b.token_digest(token),
+                          b.Principal("host-worker", frozenset({"S000"}), manager=True))])
+        def instance(authorized=True):
+            return b.Broker(self.reopen(), credentials, hot=True, clock=lambda: 1,
+                            cutover_authorizer=lambda *args: authorized)
+        def inputs(target, plan=None, pending=0):
+            snap = self.live.read_hot()
+            phase = model.dispatch_phase(snap.state)
+            manifest = model.activation_plan_digest(plan) if plan else "e"*64
+            return (c.Approval(phase.phase, target, phase.epoch, snap.head,
+                               self.binding.goal_sha, manifest),
+                    c.Observation(snap.head, self.binding.goal_sha, manifest,
+                                  0, 0, pending, 0, True, True, True, True))
+        approval, observation = inputs(c.V2_DRAINING)
+        with self.assertRaises(b.AdmissionError):
+            instance(False).transition_cutover(c.V2_DRAINING, approval, observation)
+        self.api.lose_response = True
+        self.assertTrue(instance().transition_cutover(c.V2_DRAINING, approval, observation).replayed)
+        with self.assertRaises(b.AdmissionError):
+            instance().transition_cutover(c.V2_DRAINING, approval, observation)
+        with self.assertRaises(b.AdmissionError):
+            instance().transition_cutover(c.BOTH_FROZEN, *inputs(c.BOTH_FROZEN, pending=None))
+        instance().transition_cutover(c.BOTH_FROZEN, *inputs(c.BOTH_FROZEN))
+        plan = {"evidence_sha256": "e"*64, "holds": {"V2-a": "RETAIN", "V2-b": "RETAIN"},
+                "open": {}}
+        instance().transition_cutover(c.V3_ACTIVE, *inputs(c.V3_ACTIVE, plan), plan=plan)
+        self.assertEqual(model.dispatch_phase(self.live.read_hot().state).phase, c.V3_ACTIVE)
+        self.assertEqual(instance().status(token)["eligible"], [])
+        with self.assertRaises(b.AdmissionError):
+            instance().request(token, "claim", "acquire", {})
+        with self.assertRaises(b.AdmissionError):
+            instance().worker_context(token, {})
+        for target in (c.V3_DRAINING, c.ROLLBACK_FROZEN, c.V2_ACTIVE):
+            instance().transition_cutover(target, *inputs(target))
+        self.assertEqual(model.dispatch_phase(self.live.read_hot().state).epoch, 2)
+
+    def test_foreign_existing_ref_is_not_replaced(self):
+        self.api.created = True
+        with self.assertRaises(store.StoreError):
+            self.live.bootstrap_production(self.seed)
+        self.assertEqual(self.api.head, BASE)
+        self.assertEqual(self.api.create_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
