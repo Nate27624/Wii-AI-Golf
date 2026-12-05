@@ -5,6 +5,7 @@ authorize cutover. Inputs must be fetched and pinned by a trusted caller.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -42,7 +43,8 @@ def unique_pairs(pairs):
     return d
 
 
-def parse_roster(comment, *, revision, main_sha, manager_id, comment_id):
+def parse_roster(comment, *, revision, main_sha, manager_id, comment_id,
+                 independent_manager=False):
     """Parse one *independently authenticated* exact GitHub roster comment.
 
     Expected revision, main head, manager and GitHub comment ID must come from
@@ -110,7 +112,9 @@ def parse_roster(comment, *, revision, main_sha, manager_id, comment_id):
             require(not any(model.overlap(p, other) for other in paths),
                     "overlapping V2 owners")
             paths.append(p)
-    require(manager_rows == 1, "not exactly one V2 manager")
+    require(type(independent_manager) is bool, "manager designation mode")
+    require(manager_rows == 1 or (independent_manager and manager_rows == 0),
+            "not exactly one V2 manager or explicitly independent designation")
     # Digest identifies the submitted roster JSON, not an authenticated GitHub
     # source, verified goal revision, or green CI receipt.
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"),
@@ -208,3 +212,127 @@ def preview(roster, *, goal_sha):
             "No V3 lease, publishing, production state or cutover"],
         "state": state,
     }
+
+
+# Reviewed historical disposition: coordination #320 revisions 75, 84, 85.
+# The first two pins identify canonical roster JSON, not GitHub authentication.
+# Rev85 explicitly preserves the parked dispatcher and completed core scope,
+# transferring six paths to the cutover task (not permission to run either).
+_CORE_PIN = (7147241239, 75,
+             "a87089045a615269a9ebd773d0433430ae82f6f4945e071010769eefb8df5fbc")
+_BASE_PIN = (7443741192, 84,
+             "3dbe052f970f801fffda5d80b7e37f3e16a7cb1b2f009bf27e4fccb786557d51")
+_CORE = "V3-P0-LEASE-CORE"
+_DISPATCHER = "S000-DISPATCHER-PAUSED"
+_CUTOVER = "V3-P0-CUTOVER-INTEGRATION"
+_TRANSFER = frozenset({
+    "src/wii_ai_golf/orchestration/state.py",
+    "src/wii_ai_golf/orchestration/broker.py",
+    "src/wii_ai_golf/orchestration/github_store.py",
+    "tests/test_v3_orchestration_state.py",
+    "tests/test_v3_work_queue_broker.py",
+    "tests/test_v3_github_store.py",
+})
+_ADDED = frozenset({
+    "src/wii_ai_golf/orchestration/cutover.py",
+    "tests/test_v3_cutover.py",
+})
+
+
+def _source_pin(result):
+    source = result["source"]
+    return (source["comment_id"], source["revision"], source["roster_digest"])
+
+
+def reconcile_preview(current, baseline, historical_core, *, goal_sha, current_pin):
+    """Preview the reviewed rev84/rev85 history disposition, with no writes.
+
+    All three arguments must be independently authenticated parsed rosters.
+    The caller pins the latest current comment ID, revision and canonical
+    digest separately; historical inputs must match the frozen reviewed pins.
+    Later scope changes outside this exact disposition require new review.
+    """
+    result = preview(current, goal_sha=goal_sha)
+    base = preview(baseline, goal_sha=goal_sha)
+    core = preview(historical_core, goal_sha=goal_sha)
+    require(type(current_pin) is tuple and _source_pin(result) == current_pin,
+            "current source pin mismatch")
+    require(_source_pin(base) == _BASE_PIN and _source_pin(core) == _CORE_PIN,
+            "historical source pin mismatch")
+    current_rows = {row["task_id"]: row for row in current["value"]["assignments"]}
+    base_rows = {row["task_id"]: row for row in baseline["value"]["assignments"]}
+    core_rows = {row["task_id"]: row for row in historical_core["value"]["assignments"]}
+    require(_CORE in core_rows and _DISPATCHER in base_rows,
+            "required historical hold missing")
+    core_paths = set(core_rows[_CORE]["owned_paths"])
+    require(_TRANSFER <= core_paths, "historical transfer source missing")
+    revision = result["source"]["revision"]
+    baseline_mode = revision == 84
+    if baseline_mode:
+        require(current_pin == _BASE_PIN, "baseline source mismatch")
+        retained = core_paths
+    else:
+        require(revision > 84, "unexpected current roster revision")
+        require(set(current_rows) == (set(base_rows) - {_DISPATCHER}) | {_CUTOVER},
+                "unexpected current task set")
+        require(current_rows[_CUTOVER]["role"] == "S000" and
+                set(current_rows[_CUTOVER]["owned_paths"]) == _TRANSFER | _ADDED,
+                "unauthorized or incomplete transfer")
+        for key in set(base_rows) - {_DISPATCHER}:
+            require(current_rows[key]["role"] == base_rows[key]["role"] and
+                    set(current_rows[key]["owned_paths"]) ==
+                    set(base_rows[key]["owned_paths"]),
+                    "unreviewed change to existing scope")
+        retained = core_paths - _TRANSFER
+
+    state = result["state"]
+    tasks, holds = state["tasks"], state["holds"]
+
+    def retain_task(key, source, paths, status):
+        require(key not in tasks and "V2-" + key not in holds,
+                "duplicate historical task")
+        task = copy.deepcopy(source["state"]["tasks"][key])
+        task["paths"] = sorted(paths)
+        task["status"] = status
+        if key == _CORE:
+            task["checkpoint"]["summary"] = (
+                "SHADOW ONLY: historical core completed in #490; "
+                "reviewed rev85 scope disposition; no dispatch.")
+        tasks[key] = task
+        holds["V2-" + key] = {"paths": list(task["paths"]), "resources": []}
+
+    retain_task(_CORE, core, retained, "CLOSED")
+    # Preserve the original source state separately from the reviewed disposition.
+    result["original_v2_states"][_CORE] = core["original_v2_states"][_CORE]
+    if not baseline_mode:
+        require(base_rows[_DISPATCHER]["state"] == "PARKED",
+                "historical dispatcher not parked")
+        retain_task(_DISPATCHER, base, base_rows[_DISPATCHER]["owned_paths"], "PARKED")
+        result["original_v2_states"][_DISPATCHER] = "PARKED"
+
+    expected = {p for row in base_rows.values() for p in row["owned_paths"]} | core_paths
+    if not baseline_mode:
+        expected |= _ADDED
+    actual = [p for hold in holds.values() for p in hold["paths"]]
+    require(set(actual) == expected and len(actual) == len(expected),
+            "historical scope lost or duplicated")
+    for index, path in enumerate(actual):
+        require(not any(model.overlap(path, other) for other in actual[:index]),
+                "overlapping retained scope")
+    model.validate(state)
+    require(not state["runs"] and
+            all(task["status"] in {"BLOCKED", "CLOSED", "PARKED"}
+                and task["run"] is None and task["fence"] == 0
+                for task in tasks.values()), "shadow issued authority")
+    result["reservation_count"] = len(actual)
+    result["history"] = {
+        "baseline_source": base["source"],
+        "core_source": core["source"],
+        "disposition": "rev85-reviewed-history",
+        "core_completion": "CLOSED",
+        "dispatcher_disposition": "PARKED",
+        "transferred_paths": [] if baseline_mode else sorted(_TRANSFER),
+        "retained_core_paths": sorted(retained),
+        "added_paths": [] if baseline_mode else sorted(_ADDED),
+    }
+    return result

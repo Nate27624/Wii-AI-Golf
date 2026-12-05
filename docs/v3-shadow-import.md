@@ -87,3 +87,37 @@ using no GitHub write token, game files, or private inputs.
 
 Passing synthetic tests does not establish that actual live roster/PR
 reconciliation, source provenance, deployment or cutover succeeded.
+
+
+## Final reconciliation of retained historical scope (rev84–90)
+
+The original strict parser remains the default. A trusted caller that has
+independently verified the manager designation separately from implementation
+rows may explicitly pass `independent_manager=True` to `parse_roster`.
+The trusted caller still supplies the expected manager, revision, main SHA
+and source comment ID; missing manager implementation rows are not a lease.
+
+Use `reconcile_preview(current, baseline, historical_core, goal_sha=...,
+current_pin=(comment_id, revision, canonical_sha256))` for the reviewed
+rev85 history disposition. All three parsed inputs must come from independently
+authenticated source comments. The current pin is separately supplied, not
+derived from untrusted input. Historical pins are frozen to rev75
+([source](https://github.com/Nate27624/Wii-AI-Golf/pull/320#issuecomment-7147241239))
+and rev84
+([source](https://github.com/Nate27624/Wii-AI-Golf/pull/320#issuecomment-7443741192)).
+The reviewed disposition is recorded in roster rev85 and reproduced in
+[rev89](https://github.com/Nate27624/Wii-AI-Golf/pull/320#issuecomment-7444247468).
+The full historical core source is retained in the input provenance, with
+six explicitly transferred paths and nine retained paths in the final view;
+the old dispatcher remains parked. No history is invented or implicitly released.
+The original core state is preserved separately from its reviewed completed status.
+
+Frozen real public JSON fixtures verify rev84 with rev75 (22 tasks, 21 holds,
+88 paths), and rev89/rev90 with both historical sources (23 tasks, 22 holds,
+90 paths, 8 closed / 3 parked / 12 blocked). Zero active runs or fences.
+Negative controls reject changed source pins, unauthorized transfers and
+path loss. This is an inert preview only; it cannot activate V3, grant a
+worker identity, authorize a live action or publish a state ref. A later
+roster scope change requires explicit reviewed reconciliation, not a relaxed
+parser. The full original comment bodies and authenticated GitHub fetch are
+caller-owned; the canonical JSON digest is not itself source authentication.
