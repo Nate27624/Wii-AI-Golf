@@ -14,9 +14,10 @@ import hmac
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from . import state as model
+from . import cutover
 from . import github_store as storage
 from . import artifact_gateway as gateway
 
@@ -124,7 +125,8 @@ class Broker:
     The host must serialize this broker with any future external effects.
     """
     def __init__(self, store, credentials, *, clock=None, reviewer=None, inspector=None,
-                 publication_observer=None, hot=False, history_cursor_key=None):
+                 publication_observer=None, hot=False, history_cursor_key=None,
+                 cutover_authorizer=None):
         require(type(hot) is bool, "invalid store mode")
         require(history_cursor_key is None or (type(history_cursor_key) is bytes
                 and 32 <= len(history_cursor_key) <= 128), "invalid cursor key")
@@ -136,6 +138,9 @@ class Broker:
         self._reviewer = reviewer
         self._inspector = inspector
         self._publication_observer = publication_observer
+        require(cutover_authorizer is None or callable(cutover_authorizer),
+                "invalid cutover authorizer")
+        self._cutover_authorizer = cutover_authorizer
         self._lock = threading.RLock()
 
     def _read(self):
@@ -165,7 +170,7 @@ class Broker:
         return sorted(principal.roles)
 
     def _candidates(self, current, principal, now):
-        if principal.read_only:
+        if principal.read_only or not model.dispatch_allowed(current, "acquire"):
             return []
         return [k for k in model.dispatch_candidates(current, self._roles(principal), now)
                 if k != model.MANAGER or principal.manager]
@@ -291,7 +296,8 @@ class Broker:
             manager_allowed = run["task"] != model.MANAGER or principal.manager
             result["lease"] = {"task": run["task"], "run_id": run_id,
                                "fence": run["fence"], "expires": run["expires"],
-                               "active": run["status"] == "IN_PROGRESS" and role_allowed and manager_allowed}
+                               "active": (run["status"] == "IN_PROGRESS" and role_allowed
+                                          and manager_allowed and model.dispatch_allowed(effective, "renew"))}
         if action == "accept_artifact":
             record = self._artifact(snapshot, op)
             require(record is not None, "artifact acceptance missing")
@@ -321,6 +327,7 @@ class Broker:
                 "durable hot executor required")
         with self._lock:
             snap = self._read()
+            require(model.dispatch_allowed(snap.state, "cancel_publication"), "dispatch frozen")
             require(self._pending(snap) == intent, "exact pending intent required")
             row = self._publication(snap, intent)
             require(row is not None and row["resolution"] is None, "unresolved intent missing")
@@ -350,6 +357,7 @@ class Broker:
                     "durable executor must also be the configured observer")
         with self._lock:
             snap = self._read()
+            require(model.dispatch_allowed(snap.state, "dispatch_publication"), "dispatch frozen")
             require(self._pending(snap) == intent, "exact pending intent required")
             row = self._publication(snap, intent)
             require(row is not None and row["resolution"] is None, "unresolved intent missing")
@@ -358,8 +366,10 @@ class Broker:
                     "accepted artifact and immutable inspector required")
             task, run_id, fence = (record[k] for k in ("task", "run_id", "fence"))
             def revalidate():
-                require(self._read().head == snap.head, "pending queue snapshot changed")
-                current = model.sweep(snap.state, self._now(snap))
+                fresh = self._read()
+                require(fresh.head == snap.head, "pending queue snapshot changed")
+                require(model.dispatch_allowed(fresh.state, "dispatch_publication"), "dispatch frozen")
+                current = model.sweep(fresh.state, self._now(fresh))
                 model.active(current, task, run_id, fence)
                 require(record["goal_sha"] == current["oversight"]["goal_sha"]
                         and record["head"] == current["tasks"][task]["checkpoint"]["head"],
@@ -383,6 +393,40 @@ class Broker:
             revalidate()
             executor.send(command)
             return {"attempted": True, "settled": False, "intent": intent}
+
+    def transition_cutover(self, target, approval, observation):
+        """Host-only disposable rehearsal, not a worker request or production grant.
+
+        The trusted authorizer verifies actual capability observations and
+        operator approval for this exact repository, ref, tip and transition.
+        Pending publication must be independently cancelled/settled first:
+        moving its pinned queue head could invalidate a durable send marker.
+        On uncertain writes reconcile the durable receipt; never blindly retry.
+        """
+        require(self._hot and self._cutover_authorizer is not None,
+                "host cutover authorization unavailable")
+        require(type(approval) is cutover.Approval and type(observation) is cutover.Observation,
+                "verified host inputs required")
+        with self._lock:
+            snap = self._read()
+            require(observation.head == snap.head and approval.head == snap.head,
+                    "cutover snapshot changed")
+            require(self._pending(snap) is None and observation.v3_pending == 0,
+                    "pending publication must settle before cutover")
+            # The trusted callback is independent of ordinary worker/maintenance
+            # roles. It must verify actual external freeze and revocation.
+            require(self._cutover_authorizer(approval, observation, self._store.prefix,
+                                            self._store.branch, copy.deepcopy(snap)) is True,
+                    "operator cutover authorization denied")
+            try:
+                proposed = model.propose_cutover(snap.state, target, approval,
+                                                  observation, self._now(snap))
+            except cutover.CutoverError as exc:
+                raise AdmissionError("invalid cutover transition") from exc
+            fingerprint = digest([self._store.prefix, self._store.branch, target,
+                                  asdict(approval), asdict(observation)])
+            return self._store.publish_hot(snap, "cutover-" + fingerprint, fingerprint,
+                                           lambda state, cold_exists: proposed)
 
     def request(self, token, request_id, action, payload):
         """Authenticate, validate, transition and persist metadata; never source IO."""
@@ -416,6 +460,7 @@ class Broker:
                 # A receipt is historical, not a fresh grant. Authentication
                 # still applies; replay does not renew an expired lease.
                 return self._response(snap, principal, request_id, action, op, True, now)
+            require(model.dispatch_allowed(current, action), "dispatch frozen")
             pending = self._pending(snap)
             require(pending is None or action == "resolve_publication",
                     "unresolved publication; queue frozen")
@@ -622,6 +667,9 @@ def _read_subset(row, keys):
 def _operator_status(view, *, hot=False, wire_version=2):
     """Explicit allowlist matching the corresponding LocalOps wire."""
     state = view["state"]
+    # Older operator wires encode only publication freeze. Do not misrepresent
+    # managed authority as healthy until a compatible LocalOps wire is agreed.
+    require("dispatch" not in state, "managed dispatch read wire unavailable")
     require(state["version"] == (3 if hot else 2), "unsupported read wire source version")
     require(view["manager_authorized"] is False and view["eligible"] == [],
             "operator-only projection required")
