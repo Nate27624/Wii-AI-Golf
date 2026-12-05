@@ -2,6 +2,9 @@ name: V3 staged knowledge offline
 on:
   pull_request:
     paths:
+      - 'AGENTS.md'
+      - 'docs/v2-agent-continuity.md'
+      - 'docs/v2-universal-prompts.md'
       - 'ONBOARDING.md'
       - 'GOALS.md'
       - 'ROADMAP.md'
