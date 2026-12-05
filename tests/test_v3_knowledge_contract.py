@@ -45,5 +45,37 @@ class KnowledgeSeedTests(unittest.TestCase):
         self.assertIn("merging.md", self.docs["ONBOARDING.md"])
 
 
+    def test_localops_first_gate_in_all_entrypoints(self):
+        for name in ("AGENTS.md", "ONBOARDING.md", "docs/v2-agent-continuity.md",
+                     "docs/v2-universal-prompts.md"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            with self.subTest(document=name):
+                self.assertIn("FIRST ACTION", text[:2500])
+                self.assertIn("No substantive work without a verified claim", text[:2500])
+                self.assertIn("manager recovery", text[:3000].lower())
+
+    def test_manager_recovery_preserves_authority_and_fencing(self):
+        onboarding = self.docs["ONBOARDING.md"]
+        continuity = (ROOT / "docs/v2-agent-continuity.md").read_text(encoding="utf-8")
+        for phrase in ("explicit sole-manager succession", "not a timed lease",
+                       "Do not infer V2 expiry", "V2 comments are not atomic locks",
+                       "superseded manager must stop", "120 seconds", "stale fence",
+                       "No legacy designation"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, continuity)
+        self.assertIn("S000-MANAGER is a permanent task, never a permanent chat owner", onboarding)
+        self.assertIn("manager-authorized worker", onboarding)
+        self.assertIn("do not fall back to V2", onboarding)
+
+    def test_copyable_prompts_require_entry_gate(self):
+        prompts = (ROOT / "docs/v2-universal-prompts.md").read_text(encoding="utf-8")
+        blocks = re.findall(r"```text\n(.*?)```", prompts, re.S)
+        self.assertEqual(len(blocks), 3)
+        for block in blocks:
+            self.assertIn("FIRST ACTION", block)
+            self.assertIn("ONBOARDING.md", block)
+            self.assertIn("broker", block)
+
+
 if __name__ == "__main__":
     unittest.main()
