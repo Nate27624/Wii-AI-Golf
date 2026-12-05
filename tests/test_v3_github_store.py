@@ -978,6 +978,16 @@ class ProductionTests(unittest.TestCase):
             instance().request(token, "claim", "acquire", {})
         with self.assertRaises(b.AdmissionError):
             instance().worker_context(token, {})
+        count = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            instance().worker_receipt(token, "forbidden", "acquire", {})
+        with self.assertRaises(b.AdmissionError):
+            instance().dispatch_publication(token, "forbidden", None)
+        with self.assertRaises(b.AdmissionError):
+            instance().cancel_publication_dispatch(token, "forbidden")
+        self.assertEqual(self.api.patch_count, count)
+        self.assertEqual(self.live.read_hot().state["holds"], self.seed["holds"])
+        self.assertEqual(self.live.read_hot().state["tasks"][model.MANAGER]["status"], "OPEN")
         for target in (c.V3_DRAINING, c.ROLLBACK_FROZEN, c.V2_ACTIVE):
             instance().transition_cutover(target, *inputs(target))
         self.assertEqual(model.dispatch_phase(self.live.read_hot().state).epoch, 2)
