@@ -8,6 +8,8 @@ from __future__ import annotations
 import copy
 import re
 
+from . import cutover
+
 LEASE_SECONDS = 120
 MANAGER = "S000-MANAGER"
 MANAGER_RESOURCE = "work-queue-metadata"
@@ -109,7 +111,11 @@ def validate(state):
             and state["version"] in (2, 3), "version")
     hot = state["version"] == 3
     base_fields = ("version", "revision", "clock", "tasks", "runs", "holds", "oversight")
-    fields(state, base_fields + (("archived_fences",) if hot else ()))
+    fields(state, base_fields + (("archived_fences",) if hot else ())
+           + (("dispatch",) if "dispatch" in state else ()))
+    phase = dispatch_phase(state)
+    if phase is not None:
+        require(hot, "managed dispatch requires hot state")
     integer(state["revision"], "revision")
     integer(state["clock"], "clock")
     tasks, runs, holds = state["tasks"], state["runs"], state["holds"]
@@ -165,6 +171,8 @@ def validate(state):
             active.append((key, t))
         else:
             require(t["run"] is None, "inactive task has run")
+    if phase is not None and phase.phase not in (cutover.V3_ACTIVE, cutover.V3_DRAINING):
+        require(not active, "V3 run outside active/draining phase")
     # Iterative topological check, avoiding recursion on malformed input.
     remaining = set(tasks)
     while remaining:
@@ -271,6 +279,7 @@ def restore_hot(state, cold_runs):
     """
     validate(state)
     require(state["version"] == 3 and type(cold_runs) is dict, "hot restore input")
+    require("dispatch" not in state, "managed dispatch cannot downgrade to full ledger")
     full = copy.deepcopy(state)
     floors = full.pop("archived_fences")
     full["version"] = 2
@@ -282,6 +291,48 @@ def restore_hot(state, cold_runs):
                 "cold fence above archive floor")
     full["runs"].update(copy.deepcopy(cold_runs))
     return validate(full)
+
+
+def dispatch_phase(state):
+    """Legacy disposable snapshots have no phase; managed snapshots are strict."""
+    if "dispatch" not in state:
+        return None
+    row = state["dispatch"]
+    fields(row, ("phase", "epoch", "manifest"))
+    integer(row["epoch"], "dispatch epoch")
+    phase = cutover.PhaseRecord(**row)
+    try:
+        cutover.validate(phase)
+    except cutover.CutoverError as exc:
+        raise LeaseError("invalid dispatch record") from exc
+    return phase
+
+
+def dispatch_allowed(state, operation):
+    phase = dispatch_phase(state)
+    # Existing legacy fixtures retain their disposable behavior. A production
+    # store must require an explicit phase; legacy is never production authority.
+    return phase is None or cutover.allows(phase, "v3", operation)
+
+
+def propose_cutover(state, target, approval, observation, now):
+    """Pure metadata transition, callable only by the trusted host boundary."""
+    from dataclasses import asdict
+    validate(state)
+    require(state["version"] == 3, "managed dispatch requires hot state")
+    integer(now, "broker clock")
+    require(now >= state["clock"], "clock rollback")
+    record = dispatch_phase(state) or cutover.PhaseRecord()
+    require(type(observation) is cutover.Observation
+            and observation.goal == state["oversight"]["goal_sha"],
+            "goal observation mismatch")
+    require(observation.v3_active == sum(
+        r["status"] == "IN_PROGRESS" for r in state["runs"].values()),
+        "V3 active-run observation mismatch")
+    proposed = copy.deepcopy(state)
+    proposed["clock"] = now
+    proposed["dispatch"] = asdict(cutover.transition(record, target, approval, observation))
+    return commit(state, proposed)
 
 
 def initial(tasks, holds=None, now=0, *, goal_sha):
@@ -325,7 +376,7 @@ def sweep(state, now):
 
 def eligible(s, key, role):
     t = s["tasks"][key]
-    return (t["role"] == role and t["status"] == "OPEN"
+    return (dispatch_allowed(s, "acquire") and t["role"] == role and t["status"] == "OPEN"
             and all(s["tasks"][d]["status"] == "CLOSED" for d in t["dependencies"])
             and not any(resources_conflict(t, h) for h in s["holds"].values())
             and not any(u["status"] == "IN_PROGRESS" and resources_conflict(t, u)
@@ -358,6 +409,7 @@ def acquire(state, task, run_id, role, now, *, cold_run_exists=None):
     ident(run_id)
     require(isinstance(role, str) and role in ROLES, "role")
     s = prepare(state, now)
+    require(dispatch_allowed(s, "acquire"), "dispatch frozen")
     require(task in s["tasks"], "unknown task")
     t = s["tasks"][task]
     if run_id in s["runs"]:
@@ -408,8 +460,10 @@ def renew(state, task, run_id, fence, now, progress=None):
 
 
 def finish(state, task, run_id, fence, now, outcome, progress):
-    require(task != MANAGER or outcome == "BLOCKED",
-            "manager must finish via manager_pass or explicitly block")
+    phase = dispatch_phase(state)
+    require(task != MANAGER or outcome == "BLOCKED" or
+            (outcome == "OPEN" and phase is not None and phase.phase == cutover.V3_DRAINING),
+            "manager must finish via manager_pass or explicitly block (drain may release)")
     """Atomic terminal receipt and release. Exact terminal retries are no-ops."""
     require(isinstance(outcome, str) and outcome in {"OPEN", "BLOCKED", "PARKED", "CLOSED"},
             "invalid finish outcome")
@@ -459,6 +513,7 @@ def manager_pass(state, run_id, fence, now, observed_revision, progress,
     # A retry cannot silently repeat manager mutations. Broker reconciles the
     # committed review receipt after uncertain delivery; retry against latest
     # state is rejected rather than applying a second pass.
+    require(dispatch_allowed(state, "manager_pass"), "dispatch frozen")
     require(observed_revision == state["revision"], "review snapshot changed")
     s = prepare(state, now)
     require(s["oversight"]["epoch"] == state["oversight"]["epoch"],
