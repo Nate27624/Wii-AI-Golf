@@ -205,10 +205,17 @@ class Broker:
         require(not self._hot, "hot capacity wire unavailable")
         return storage.capacity_report(self._store.read())
 
-    def hot_capacity(self, token):
+    def hot_capacity(self, token, *, wire_version=3):
         principal = self._credentials.authenticate(token)
         require(principal.read_only and self._hot, "hot operator capacity unavailable")
-        return storage.hot_capacity_report(self._store.read_hot())
+        snap = self._store.read_hot()
+        phase = model.dispatch_phase(snap.state)
+        require((phase is not None) == (wire_version == 4), "incompatible dispatch read wire")
+        result = storage.hot_capacity_report(snap)
+        if wire_version == 4:
+            result["wire_version"] = 4
+            result["dispatch"] = _read_dispatch(snap.state["dispatch"])
+        return result
 
     def task_history(self, token, task, *, limit=20, cursor=None):
         """Authenticated read-only view for the single LocalOps interface."""
@@ -217,7 +224,7 @@ class Broker:
         require(not self._hot, "permanent hot history unavailable")
         return self._store.task_history(task, limit=limit, cursor=cursor)
 
-    def hot_history(self, token, project, task, *, limit=20, cursor=None):
+    def hot_history(self, token, project, task, *, limit=20, cursor=None, wire_version=None):
         """Read permanent task history using an authenticated immutable pin.
 
         Only a trusted project-bound endpoint supplies project. A host-owned
@@ -255,6 +262,9 @@ class Broker:
             if snap.manifest["event_counts"].get(task) != row["count"]:
                 raise CursorError("invalid history snapshot")
             position, expires = row["position"], row["expires"]
+        if wire_version is not None:
+            require((model.dispatch_phase(snap.state) is not None) == (wire_version == 4),
+                    "incompatible dispatch history wire")
         page = self._store.hot_task_history(snap, task, limit=limit, position=position)
         next_position = page.pop("next_position")
         page["next_cursor"] = None if next_position is None else encode_cursor(
@@ -762,12 +772,20 @@ def _read_subset(row, keys):
     return {key: row[key] for key in keys}
 
 
+def _read_dispatch(row):
+    phase = cutover.PhaseRecord(**row)
+    cutover.validate(phase)
+    return {"phase": phase.phase, "epoch": phase.epoch,
+            "new_work_frozen": not cutover.allows(phase, "v3", "acquire")}
+
+
 def _operator_status(view, *, hot=False, wire_version=2):
     """Explicit allowlist matching the corresponding LocalOps wire."""
     state = view["state"]
     # Older operator wires encode only publication freeze. Do not misrepresent
     # managed authority as healthy until a compatible LocalOps wire is agreed.
-    require("dispatch" not in state, "managed dispatch read wire unavailable")
+    require(("dispatch" in state) == (hot and wire_version == 4),
+            "incompatible managed dispatch read wire")
     require(state["version"] == (3 if hot else 2), "unsupported read wire source version")
     require(view["manager_authorized"] is False and view["eligible"] == [],
             "operator-only projection required")
@@ -790,8 +808,10 @@ def _operator_status(view, *, hot=False, wire_version=2):
     pending = view["publication_pending"]
     result["publications"] = {} if pending is None else {
         pending: {"resolution": view["publications"][pending]["resolution"]}}
-    if hot and wire_version == 3:
-        result["wire_version"] = 3
+    if hot and wire_version in (3, 4):
+        result["wire_version"] = wire_version
+        if wire_version == 4:
+            result["dispatch"] = _read_dispatch(state["dispatch"])
         result["publication_supported"] = True
         result["queue_frozen"] = pending is not None
     elif hot:
@@ -831,6 +851,11 @@ def _operator_history(page, *, hot=False, wire_version=2):
             safe = {"resolution": _read_subset(data["resolution"], ("observed_head",))}
         elif kind == "oversight_changed":
             safe = _read_subset(data, ("epoch",))
+        elif hot and wire_version == 4 and kind == "dispatch_changed":
+            safe = {"before": None if data["before"] is None else _read_dispatch(data["before"]),
+                    "after": _read_dispatch(data["after"])}
+        elif hot and wire_version == 4 and kind == "holds_transferred":
+            safe = {"removed_count": len(data["removed"])}
         else:
             raise AdmissionError("unsupported read history event")
         row["data"] = safe
@@ -895,6 +920,8 @@ class OperatorReadEndpoint:
             return error(404, "not found")
         route = target[len(self._prefix):]
         try:
+            if route.startswith("/read-v4/"):
+                return self._hot_route(route[len("/read-v4"):], token, wire_version=4)
             if route.startswith("/read-v3/"):
                 return self._hot_route(route[len("/read-v3"):], token, wire_version=3)
             if route.startswith("/read-v2/"):
@@ -943,8 +970,8 @@ class OperatorReadEndpoint:
             return self._reply(200, _operator_status(self._broker.status(token), hot=True,
                                                     wire_version=wire_version))
         if route == "/capacity":
-            if wire_version == 3:
-                return self._reply(200, self._broker.hot_capacity(token))
+            if wire_version in (3, 4):
+                return self._reply(200, self._broker.hot_capacity(token, wire_version=wire_version))
             return error(503, "capacity unavailable")
         path, mark, query = route.partition("?")
         parts = path.split("/")
@@ -964,7 +991,7 @@ class OperatorReadEndpoint:
         if not 1 <= limit <= 50:
             return error(400, "invalid query")
         page = self._broker.hot_history(token, self._project, parts[2],
-                                        limit=limit, cursor=values.get("cursor"))
+                                        limit=limit, cursor=values.get("cursor"), wire_version=wire_version)
         return self._reply(200, _operator_history(page, hot=True, wire_version=wire_version))
 
 
