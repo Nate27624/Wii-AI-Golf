@@ -366,5 +366,51 @@ class ManagedLeaseCompatibilityTests(unittest.TestCase):
                        cold_run_exists=lambda key: key in cold or key in newer)
 
 
+
+class HoldTransferTests(unittest.TestCase):
+    def setUp(self):
+        held = task(["src/held"])
+        held["status"] = "BLOCKED"
+        self.base, _ = v3.hot_projection(queue({"held": held, "other": task(["src/other"])},
+                                      {"V2-held": {"paths": ["src/held"], "resources": []}}))
+        self.base["dispatch"] = {"phase": "V3_ACTIVE", "epoch": 1, "manifest": "c"*64}
+        self.plan = {"revision": self.base["revision"], "epoch": 1, "goal": GOAL,
+                     "evidence_sha256": "d"*64, "task": "held",
+                     "expected_hold": copy.deepcopy(self.base["holds"]["V2-held"]),
+                     "role": "S002", "priority": 2, "objective": "repair",
+                     "acceptance": "review", "checkpoint": progress(), "dependencies": []}
+
+    def test_exact_scope_and_overlap_rejection(self):
+        before = copy.deepcopy(self.base)
+        after = v3.propose_hold_transfer(self.base, self.plan, 1)
+        self.assertEqual(self.base, before)
+        self.assertEqual(after["tasks"]["held"]["paths"], ["src/held"])
+        self.assertEqual(after["tasks"]["held"]["status"], "OPEN")
+        self.assertEqual(after["archived_fences"], before["archived_fences"])
+        self.assertEqual(after["tasks"]["other"], before["tasks"]["other"])
+        for change in ("hold", "task", "parked"):
+            candidate = copy.deepcopy(self.base)
+            if change == "hold":
+                candidate["holds"]["V2-extra"] = {"paths": ["src"], "resources": []}
+            elif change == "task":
+                candidate["tasks"]["other"]["paths"] = ["src"]
+            else:
+                candidate["tasks"]["held"]["status"] = "PARKED"
+            with self.subTest(change=change), self.assertRaises(v3.LeaseError):
+                v3.propose_hold_transfer(candidate, self.plan, 1)
+
+    def test_expire_only_at_recorded_boundary(self):
+        claimed, _ = v3.acquire(self.base, "other", "old", "S000", 10,
+                                cold_run_exists=lambda _: False)
+        plan = {**self.plan, "revision": claimed["revision"]}
+        with self.assertRaises(v3.LeaseError):
+            v3.propose_hold_transfer(claimed, plan, 309)
+        transferred = v3.propose_hold_transfer(claimed, plan, 310)
+        self.assertEqual(transferred["runs"]["old"]["outcome"], "EXPIRED")
+        self.assertEqual(transferred["runs"]["old"]["expires"], 310)
+        self.assertEqual(transferred["tasks"]["other"]["status"], "OPEN")
+        self.assertEqual(transferred["tasks"]["held"]["status"], "OPEN")
+
+
 if __name__ == "__main__":
     unittest.main()
