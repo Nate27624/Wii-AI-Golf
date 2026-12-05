@@ -196,7 +196,7 @@ def validate(state):
             integer(run[name], name)
         require(run["acquired"] <= run["heartbeat"] <= state["clock"]
                 and run["expires"] - run["heartbeat"] in
-                 ((LEASE_SECONDS, V3_LEASE_SECONDS) if hot else (LEASE_SECONDS,)),
+                 ((LEASE_SECONDS, V3_LEASE_SECONDS) if phase is not None else (LEASE_SECONDS,)),
                 "invalid lease times")
         if run["status"] == "IN_PROGRESS":
             require(t["status"] == "IN_PROGRESS" and t["run"] == key
