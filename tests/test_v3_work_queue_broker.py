@@ -401,6 +401,120 @@ class HotBrokerTests(unittest.TestCase):
         lease = self.req(who, request_id, "acquire")["lease"]
         return {k: lease[k] for k in ("task", "run_id", "fence")}
 
+    def cutover_broker(self, authorize=True):
+        return b.Broker(self.store, self.credentials, hot=True, clock=lambda: self.now,
+                        reviewer=lambda *args: self.allow_review,
+                        cutover_authorizer=lambda *args: authorize)
+
+    def cutover_inputs(self, target, **changes):
+        from dataclasses import replace
+        from wii_ai_golf.orchestration import cutover as c
+        snap = self.store.read_hot()
+        phase = model.dispatch_phase(snap.state) or c.PhaseRecord()
+        obs = c.Observation(snap.head, snap.state["oversight"]["goal_sha"],
+                            "c" * 64, 0, sum(r["status"] == "IN_PROGRESS"
+                                             for r in snap.state["runs"].values()),
+                            0, 0, True, True, True, True)
+        obs = replace(obs, **changes)
+        return c.Approval(phase.phase, target, phase.epoch, obs.head,
+                          obs.goal, obs.manifest), obs
+
+    def test_cutover_persists_freeze_restart_and_reopens_only_after_activation(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.broker = self.cutover_broker()
+        for phase in (c.V2_DRAINING, c.BOTH_FROZEN):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+            self.reopen()
+            self.assertEqual(model.dispatch_phase(self.store.read_hot().state).phase, phase)
+            self.assertEqual(self.broker.status(self.tokens["m"])["eligible"], [])
+            patches = self.api.patch_count
+            with self.assertRaises(b.AdmissionError):
+                self.req("m", "frozen-" + phase, "acquire")
+            self.assertEqual(self.api.patch_count, patches)
+            self.broker = self.cutover_broker()
+        self.broker.transition_cutover(c.V3_ACTIVE, *self.cutover_inputs(c.V3_ACTIVE))
+        self.reopen()
+        manager = self.claim("m", "activated")
+        self.assertEqual(manager["task"], model.MANAGER)
+        snap = self.store.read_hot()
+        page = self.store.hot_task_history(snap, model.MANAGER, limit=50)
+        transitions = [e["data"]["after"]["phase"] for e in page["events"]
+                       if e["kind"] == "dispatch_changed"]
+        self.assertEqual(transitions, [c.V3_ACTIVE, c.BOTH_FROZEN, c.V2_DRAINING])
+
+    def test_cutover_denies_worker_approval_and_stale_snapshot(self):
+        from dataclasses import replace
+        from wii_ai_golf.orchestration import cutover as c
+        approval, obs = self.cutover_inputs(c.V2_DRAINING)
+        patches = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            self.req("s", "unauthorized", "transition_cutover", {})
+        with self.assertRaises(b.AdmissionError):
+            self.broker.transition_cutover(c.V2_DRAINING, approval, obs)
+        with self.assertRaises(b.AdmissionError):
+            self.cutover_broker(False).transition_cutover(c.V2_DRAINING, approval, obs)
+        with self.assertRaises(b.AdmissionError):
+            self.cutover_broker().transition_cutover(
+                c.V2_DRAINING, replace(approval, head="d"*40), obs)
+        with self.assertRaises(model.LeaseError):
+            self.cutover_broker().transition_cutover(
+                c.V2_DRAINING, approval, replace(obs, v3_active=1))
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_cutover_rollback_drains_active_leases_and_preserves_replay(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.broker = self.cutover_broker()
+        for phase in (c.V2_DRAINING, c.BOTH_FROZEN, c.V3_ACTIVE):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        manager = self.claim("m", "manager")
+        specialist = self.claim("a", "specialist")
+        self.broker.transition_cutover(c.V3_DRAINING,
+                                      *self.cutover_inputs(c.V3_DRAINING,
+                                                           v3_dispatch_revoked=False))
+        self.reopen()
+        self.assertEqual(self.broker.status(self.tokens["m"])["eligible"], [])
+        with self.assertRaises(b.AdmissionError):
+            self.req("b", "new-claim", "acquire")
+        with self.assertRaises(b.AdmissionError):
+            self.req("m", "manager-mutation", "manager_pass", {})
+        with self.assertRaises(b.AdmissionError):
+            self.req("a", "artifact", "accept_artifact", {})
+        with self.assertRaises(b.AdmissionError):
+            self.cutover_broker().transition_cutover(c.ROLLBACK_FROZEN,
+                                                     *self.cutover_inputs(c.ROLLBACK_FROZEN))
+        self.req("m", "drain-manager", "finish", {**manager, "outcome": "OPEN",
+                                                 "progress": progress()})
+        self.req("a", "drain-worker", "finish", {**specialist, "outcome": "CLOSED",
+                                                 "progress": progress()})
+        self.broker = self.cutover_broker()
+        for phase in (c.ROLLBACK_FROZEN, c.V2_ACTIVE):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        self.reopen()
+        self.assertEqual(model.dispatch_phase(self.store.read_hot().state).epoch, 2)
+        patches = self.api.patch_count
+        replay = self.req("a", "specialist", "acquire")
+        self.assertTrue(replay["replayed"])
+        self.assertFalse(replay["lease"]["active"])
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_managed_dispatch_cannot_be_silently_removed_or_reported_healthy(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.cutover_broker().transition_cutover(c.V2_DRAINING,
+                                                 *self.cutover_inputs(c.V2_DRAINING))
+        snap = self.store.read_hot()
+        def strip(state, cold_exists):
+            state.pop("dispatch")
+            state["revision"] += 1
+            return state
+        patches = self.api.patch_count
+        with self.assertRaises(storage.StoreError):
+            self.store.publish_hot(snap, "ordinary-operation", "d"*64, strip)
+        self.assertEqual(self.api.patch_count, patches)
+        endpoint = b.OperatorReadEndpoint("wii-golf", self.broker)
+        code, _, _ = endpoint.handle("GET", "/v3/projects/wii-golf/read-v3/status",
+                                     "Bearer " + self.tokens["r"])
+        self.assertEqual(code, 503)
+
     def test_reopen_terminal_replay_and_conflicting_request(self):
         a = self.claim("a", "claim")
         self.now = 121
