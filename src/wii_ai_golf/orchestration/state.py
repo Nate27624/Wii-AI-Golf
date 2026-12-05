@@ -11,6 +11,7 @@ import re
 from . import cutover
 
 LEASE_SECONDS = 120
+V3_LEASE_SECONDS = 300
 MANAGER = "S000-MANAGER"
 MANAGER_RESOURCE = "work-queue-metadata"
 REVIEW_SECONDS = 300
@@ -194,7 +195,8 @@ def validate(state):
         for name in ("acquired", "heartbeat", "expires"):
             integer(run[name], name)
         require(run["acquired"] <= run["heartbeat"] <= state["clock"]
-                and run["expires"] == run["heartbeat"] + LEASE_SECONDS,
+                and run["expires"] - run["heartbeat"] in
+                 ((LEASE_SECONDS, V3_LEASE_SECONDS) if phase is not None else (LEASE_SECONDS,)),
                 "invalid lease times")
         if run["status"] == "IN_PROGRESS":
             require(t["status"] == "IN_PROGRESS" and t["run"] == key
@@ -442,7 +444,7 @@ def commit(before, after):
 
 
 def sweep(state, now):
-    """Reconcile expired runs, including at the exact 120s boundary."""
+    """Reconcile expired runs at each recorded expiration boundary."""
     return commit(state, prepare(state, now))
 
 
@@ -476,6 +478,13 @@ def candidates(state, role, now):
     return dispatch_candidates(state, [role], now)
 
 
+def lease_duration(state):
+    """Managed V3 leases are longer; legacy unmanaged models retain 120s."""
+    phase = dispatch_phase(state)
+    return (V3_LEASE_SECONDS if phase is not None and phase.phase in
+            (cutover.V3_ACTIVE, cutover.V3_DRAINING) else LEASE_SECONDS)
+
+
 def acquire(state, task, run_id, role, now, *, cold_run_exists=None):
     ident(task)
     ident(run_id)
@@ -502,7 +511,7 @@ def acquire(state, task, run_id, role, now, *, cold_run_exists=None):
     t["run"] = run_id
     t["status"] = "IN_PROGRESS"
     s["runs"][run_id] = {"task": task, "fence": t["fence"], "acquired": now,
-                         "heartbeat": now, "expires": now + LEASE_SECONDS,
+                         "heartbeat": now, "expires": now + lease_duration(s),
                          "status": "IN_PROGRESS", "outcome": None, "receipt": None}
     return commit(state, s), t["fence"]
 
@@ -527,7 +536,7 @@ def renew(state, task, run_id, fence, now, progress=None):
         checkpoint(progress)
         t["checkpoint"] = copy.deepcopy(progress)
     run["heartbeat"] = now
-    run["expires"] = now + LEASE_SECONDS
+    run["expires"] = now + lease_duration(s)
     return commit(state, s)
 
 

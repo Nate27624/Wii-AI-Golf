@@ -311,5 +311,60 @@ class HotStateTests(unittest.TestCase):
             v3.hot_projection(hot)
 
 
+
+class ManagedLeaseCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.base = queue({"a": task(["src/a"])})
+        self.hot, _ = v3.hot_projection(self.base)
+        self.hot["dispatch"] = {"phase": "V3_ACTIVE", "epoch": 1, "manifest": "c"*64}
+        self.old, self.fence = v3.acquire(self.hot, "a", "old-run", "S000", 10,
+                                          cold_run_exists=lambda _: False)
+        self.old["runs"]["old-run"]["expires"] = 130
+        v3.validate(self.old)
+
+    def test_managed_and_unmanaged_lease_lengths(self):
+        for state, expected in ((self.base, 130), (self.hot, 310)):
+            result, _ = v3.acquire(state, "a", "new-run", "S000", 10,
+                                   cold_run_exists=lambda _: False)
+            self.assertEqual(result["runs"]["new-run"]["expires"], expected)
+        self.assertEqual(v3.REVIEW_SECONDS, 300)
+
+    def test_old_expiry_preserved_and_renewal_upgrades(self):
+        renewed = v3.renew(self.old, "a", "old-run", self.fence, 129)
+        self.assertEqual(renewed["runs"]["old-run"]["expires"], 429)
+        self.assertEqual(self.old["runs"]["old-run"]["expires"], 130)
+        self.assertEqual(renewed["tasks"]["a"]["fence"], self.fence)
+        for now in (130, 131):
+            with self.assertRaises(v3.LeaseError):
+                v3.renew(self.old, "a", "old-run", self.fence, now)
+        self.assertEqual(v3.sweep(renewed, 428)["tasks"]["a"]["status"], "IN_PROGRESS")
+        self.assertEqual(v3.sweep(renewed, 429)["tasks"]["a"]["status"], "OPEN")
+
+    def test_mixed_history_archive_and_stale_fence(self):
+        swept = v3.sweep(self.old, 130)
+        fresh, fence = v3.acquire(swept, "a", "fresh-run", "S000", 131,
+                                  cold_run_exists=lambda _: False)
+        self.assertEqual(fence, self.fence + 1)
+        self.assertEqual(fresh["runs"]["old-run"]["expires"], 130)
+        self.assertEqual(fresh["runs"]["fresh-run"]["expires"], 431)
+        self.assertEqual(v3.validate(json.loads(json.dumps(fresh))), fresh)
+        for duration in (119, 121, 299, 301):
+            bad = copy.deepcopy(fresh)
+            bad["runs"]["fresh-run"]["expires"] = 131 + duration
+            with self.subTest(duration=duration), self.assertRaises(v3.LeaseError):
+                v3.validate(bad)
+        hot, cold = v3.compact_hot(fresh)
+        self.assertEqual(cold["old-run"]["expires"], 130)
+        self.assertEqual(hot["archived_fences"]["a"], self.fence)
+        with self.assertRaises(v3.LeaseError):
+            v3.finish(hot, "a", "old-run", self.fence, 132, "CLOSED", progress())
+        closed = v3.finish(hot, "a", "fresh-run", fence, 132, "OPEN", progress())
+        hot, newer = v3.compact_hot(closed)
+        self.assertEqual(newer["fresh-run"]["expires"], 431)
+        with self.assertRaises(v3.LeaseError):
+            v3.acquire(hot, "a", "old-run", "S000", 133,
+                       cold_run_exists=lambda key: key in cold or key in newer)
+
+
 if __name__ == "__main__":
     unittest.main()
