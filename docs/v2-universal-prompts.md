@@ -10,6 +10,8 @@ background job, Dolphin launch, private capture, publication or training approva
 Use the real current role and unique S00N-name identity; a same-chat CONTINUE
 never silently changes identity.
 
+**FIRST ACTION — LocalOps / Work Queue ownership:** all prompts, including plain INIT or CONTINUE, must first read [ONBOARDING.md](../ONBOARDING.md) and verify authoritative dispatch mode. **No substantive work without a verified claim.** Once V3 is activated, use broker acquisition/fencing and durable task context, not the V2 roster. Before cutover the V2 procedures below apply. If the manager is unavailable, use [manager recovery](v2-agent-continuity.md#manager-recovery-no-permanent-chat-owner), not indefinite waiting or unassigned review.
+
 ## 1. Universal INIT V2 — new conversation
 
 ```text
@@ -21,7 +23,10 @@ Coordination: https://github.com/Nate27624/Wii-AI-Golf/pull/320
 Join Wii Sports Golf V2 as an independently accountable agent, but DO NOT
 independently choose a task or implement files from the priority board.
 
-1. Read latest main, AGENTS.md, docs/v2-navigation.md, charter,
+1. FIRST ACTION: read ONBOARDING.md and verify dispatch authority and task
+   ownership before substantive work. If V3 is active, acquire via the approved
+   broker and load the task checkpoint; do not use this V2 procedure.
+   While V2 is authoritative, read latest main, AGENTS.md, docs/v2-navigation.md, charter,
    docs/v2-agent-continuity.md, root merging.md, scripts/agent_init.py,
    the latest S000 priority board AND latest [S000-manager] ASSIGNMENT
    ROSTER V2 comment on PR #320. Verify single manager and real CLAIMs.
@@ -36,8 +41,10 @@ independently choose a task or implement files from the priority board.
    an attractive P0 that other agents can also see.
 3. If no unique matching manager assignment exists, post a bounded
    ASSIGNMENT REQUEST on #320 (or report what identity/role needs assignment)
-   and PARK without unowned code edits. Check open PRs, changed-file
-   overlap and old claims before accepting any roster entry.
+   and PARK without substantive work (including review) if the manager is
+   available. If unavailable, request explicit operator-authorized sole-manager
+   succession per continuity; never treat a completed V2 row as a timed lease.
+   Check open PRs, changed-file overlap and old claims before accepting a roster entry.
 4. Once assigned, post [YOUR_INSTANCE] CLAIM on the canonical issue/PR,
    referencing the exact manager roster comment, owned paths, dependency,
    acceptance criteria and evidence limits. One task, one canonical code owner.
@@ -61,7 +68,10 @@ CONTINUE V2 — UNIVERSAL AGENT
 Remain the SAME agent: keep your existing role, exact instance ID and active
 CLAIM. Do not silently take a new role or adopt another agent's files.
 
-1. Read latest main, root merging.md, docs/v2-agent-continuity.md,
+1. FIRST ACTION: read ONBOARDING.md and verify current dispatch authority and
+   task ownership. If V3 is active, verify the live fence or acquire fresh work
+   from the approved broker; recover the durable checkpoint, not stale chat scope.
+   Otherwise read latest main, root merging.md, docs/v2-agent-continuity.md,
    scripts/agent_init.py --mode continue, your canonical CLAIM/HANDOFF,
    open PRs and CI, latest S000 board and latest ASSIGNMENT ROSTER V2 on
    PR #320. Check whether your assignment still matches that roster.
@@ -73,7 +83,9 @@ CLAIM. Do not silently take a new role or adopt another agent's files.
    do not use the stale candidate board to acquire competing files.
 3. If current work is complete, post a factual HANDOFF with exact SHA,
    tests/CI and evidence limits. Do NOT independently select the next P0.
-   Request a NEW named manager assignment and PARK until allocated.
+   Request a NEW named manager assignment and PARK if the manager is available.
+   If unavailable, escalate directly for explicit operator-authorized recovery;
+   a superseded manager cannot resume coordination. No unassigned review.
 4. Implement one substantive next action within your assigned paths.
    Resolve normal technical details autonomously; if blocked, provide
    source-backed findings and let S000 decide whether to reassign scope.
@@ -106,7 +118,9 @@ HANDOFF V2 — UNIVERSAL AGENT
 Your conversation is ending. Do not start or impersonate a parallel agent.
 Identify and preserve YOUR verified role, instance ID and assignment.
 
-1. Recheck latest main, root merging.md, role, active issue/PR CLAIM,
+1. FIRST ACTION: read ONBOARDING.md and verify current dispatch authority and
+   ownership. In active V3, checkpoint and release via the broker rather than
+   transferring a chat identity. In V2, recheck latest main, root merging.md, role, active issue/PR CLAIM,
    current manager ASSIGNMENT ROSTER V2 on PR #320, branches, actual CI,
    evidence bounds, blockers and the complete unfinished assignment.
 2. Complete or safely stop edits. Post [YOUR_INSTANCE] SUCCESSION HANDOFF
@@ -124,7 +138,8 @@ Identify and preserve YOUR verified role, instance ID and assignment.
    Include exact new identity/role, verified handoff permalink, task/paths,
    latest assignment roster permalink or pending transfer, verified code
    and CI evidence, unresolved blockers, root merging.md, instruction to
-   confirm manager assignment and post [SUCCESSOR] CLAIM before edits.
+   read ONBOARDING.md first, verify dispatch authority, confirm manager assignment
+   and post [SUCCESSOR] CLAIM before any substantive work.
    No placeholders, role-specific supplement, or required reconstruction.
 6. Do not create the chat yourself, start Dolphin, discard research,
    auto-reserve files, or assert unverified training/swing results.
