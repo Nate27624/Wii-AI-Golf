@@ -138,6 +138,8 @@ class Broker:
         self._history_cursor_key = history_cursor_key
         self._hot = hot
         self._store = store
+        self._production = getattr(store, "production_bound", False) is True
+        require(not self._production or hot, "production requires managed hot store")
         self._credentials = credentials
         self._clock = clock if clock is not None else lambda: int(time.time())
         self._reviewer = reviewer
@@ -175,7 +177,7 @@ class Broker:
         return sorted(principal.roles)
 
     def _candidates(self, current, principal, now):
-        if principal.read_only or not model.dispatch_allowed(current, "acquire"):
+        if self._production or principal.read_only or not model.dispatch_allowed(current, "acquire"):
             return []
         return [k for k in model.dispatch_candidates(current, self._roles(principal), now)
                 if k != model.MANAGER or principal.manager]
@@ -334,6 +336,7 @@ class Broker:
     def cancel_publication_dispatch(self, token, intent):
         """Host-only irreversible pre-send cancellation; not queue settlement."""
         principal = self._credentials.authenticate(token)
+        require(not self._production, "production worker/effect admission not enabled")
         require(principal.maintenance and not principal.read_only,
                 "publication cancellation not authorized")
         model.ident(intent)
@@ -360,6 +363,7 @@ class Broker:
         A transport return does not settle the intent or thaw the queue.
         """
         principal = self._credentials.authenticate(token)
+        require(not self._production, "production worker/effect admission not enabled")
         require(principal.maintenance and not principal.read_only,
                 "publication dispatch not authorized")
         model.ident(intent)
@@ -416,6 +420,7 @@ class Broker:
         not proof that a concurrent or in-flight operation cannot commit.
         """
         principal = self._credentials.authenticate(token)
+        require(not self._production, "production worker/effect admission not enabled")
         require(not principal.read_only and not principal.maintenance and principal.roles,
                 "worker principal required")
         model.ident(request_id)
@@ -444,6 +449,7 @@ class Broker:
         Snapshot metadata is pinned; it is not authorization for later writes.
         """
         principal = self._credentials.authenticate(token)
+        require(not self._production, "production worker/effect admission not enabled")
         require(not principal.read_only and not principal.maintenance and principal.roles,
                 "worker principal required")
         require(type(payload) is dict, "invalid context request")
@@ -490,7 +496,7 @@ class Broker:
         return result
 
     def transition_cutover(self, target, approval, observation, *, plan=None):
-        """Host-only disposable rehearsal, not a worker request or production grant.
+        """Host-only reviewed cutover, never a worker request or live-effect grant.
 
         The trusted authorizer verifies actual capability observations and
         operator approval for this exact repository, ref, tip and transition.
@@ -522,6 +528,9 @@ class Broker:
                 raise AdmissionError("invalid cutover transition") from exc
             fingerprint = digest([self._store.prefix, self._store.branch, target,
                                   asdict(approval), asdict(observation), plan])
+            if self._production:
+                return self._store.publish_production_cutover(
+                    snap, target, approval, observation, proposed["clock"], plan=plan)
             return self._store.publish_hot(snap, "cutover-" + fingerprint, fingerprint,
                                            lambda state, cold_exists: proposed)
 
@@ -529,6 +538,7 @@ class Broker:
                 expected_epoch=None):
         """Authenticate, validate, transition and persist metadata; never source IO."""
         principal = self._credentials.authenticate(token)
+        require(not self._production, "production worker admission not enabled")
         require(not principal.read_only, "read-only principal cannot mutate")
         model.ident(request_id)
         require(action in ("acquire", "renew", "finish", "manager_pass", "sweep", "accept_artifact",
