@@ -801,5 +801,113 @@ class PersistentHotTests(unittest.TestCase):
         self.assertEqual(self.api.patch_count, count)
 
 
+class PrivateProductionGit(FakeGit):
+    """Synthetic private repo identity; no network or actual credentials."""
+    def __init__(self):
+        super().__init__()
+        self.branch = store.STATE_REF
+        self.metadata = {"id": 123, "full_name": "owner/repo",
+                         "private": True, "visibility": "private"}
+
+    def __call__(self, method, path, data=None):
+        if path == "/repos/owner/repo":
+            assert method == "GET" and data is None
+            return copy.deepcopy(self.metadata)
+        assert path.startswith("/repos/owner/repo/git/")
+        return super().__call__(method, path, data)
+
+
+def inert_seed():
+    seed = initial()
+    for row in seed["tasks"].values():
+        row["status"] = "BLOCKED"
+    seed["holds"] = {"V2-" + k: {"paths": row["paths"], "resources": row["resources"]}
+                     for k, row in seed["tasks"].items() if k != model.MANAGER}
+    return model.validate(seed)
+
+
+class ProductionPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.api = PrivateProductionGit()
+        self.pins = []
+        self.allowed = True
+        def authorize(*pins):
+            self.pins.append(pins)
+            return self.allowed
+        self.host = store.GitHubStore(
+            self.api, "owner/repo", store.STATE_REF,
+            production_repository_id=123, production_authorizer=authorize)
+
+    def test_exact_private_seed_hot_conversion_and_reopen(self):
+        from wii_ai_golf.orchestration import cutover
+        seed = inert_seed()
+        self.api.lose_response = True
+        receipt = self.host.bootstrap_production(BASE, seed, "prod-seed")
+        self.assertTrue(receipt.replayed)
+        self.assertEqual(self.api.patch_count, 1)
+        self.assertEqual(self.host.read().state, seed)
+        self.assertEqual(self.pins[0], ("owner/repo", 123, store.STATE_REF,
+            "bootstrap", BASE, "prod-seed", store.fingerprint(BASE, seed),
+            store.archive_digest(store.canonical(seed))))
+        self.assertTrue(self.host.bootstrap_production(BASE, seed, "prod-seed").replayed)
+        with self.assertRaises(store.StoreError):
+            self.host.bootstrap_production(self.host.read().head, seed, "reset")
+        source = self.host.read()
+        self.api.lose_response = True
+        self.assertTrue(self.host.initialize_hot(source, "hot-prod").replayed)
+        snap = self.host.read_hot()
+        self.assertEqual(model.dispatch_phase(snap.state), cutover.PhaseRecord())
+        self.assertEqual(snap.state["tasks"], seed["tasks"])
+        self.assertEqual(snap.state["holds"], seed["holds"])
+        self.assertEqual(snap.state["runs"], {})
+        self.assertTrue(self.host.initialize_hot(source, "hot-prod").replayed)
+        self.assertEqual(self.api.patch_count, 2)
+        self.assertEqual(self.host.hot_lookup("receipt", "prod-seed")["revision"], 0)
+        self.assertEqual(self.host.hot_task_history(snap, model.MANAGER)["event_count"], 1)
+        fresh = store.GitHubStore(self.api, "owner/repo", store.STATE_REF,
+            production_repository_id=123, production_authorizer=lambda *args: False)
+        self.assertEqual(fresh.read_hot(), snap)
+        with self.assertRaises(store.StoreError):
+            self.host.publish_hot(snap, "worker", "d"*64, None)
+        with self.assertRaises(store.StoreError):
+            self.host.publish_hot(snap, "cutover-" + "d"*64, "d"*64,
+                                  None, artifact={})
+        self.assertEqual(self.api.patch_count, 2)
+
+    def test_production_denies_public_wrong_identity_and_host_denial(self):
+        seed = inert_seed()
+        original = copy.deepcopy(self.api.metadata)
+        for delta in ({"private": False}, {"visibility": "public"},
+                      {"id": 124}, {"full_name": "owner/other"}):
+            self.api.metadata = {**original, **delta}
+            with self.assertRaises(store.StoreError):
+                self.host.bootstrap_production(BASE, seed, "prod-seed")
+        self.api.metadata = original
+        self.allowed = False
+        with self.assertRaises(store.StoreError):
+            self.host.bootstrap_production(BASE, seed, "prod-seed")
+        self.assertEqual(self.api.patch_count, 0)
+        self.assertEqual(self.api.blobs, {})
+        self.assertEqual(len(self.api.commits), 1)
+
+    def test_production_requires_inert_seed_and_explicit_host(self):
+        for candidate in (initial(), {**inert_seed(), "revision": 1}):
+            with self.assertRaises(store.StoreError):
+                self.host.bootstrap_production(BASE, candidate, "prod-seed")
+        with self.assertRaises(store.StoreError):
+            self.host.bootstrap_test(BASE, inert_seed(), "prod-seed")
+        with self.assertRaises(store.StoreError):
+            store.GitHubStore(self.api, "owner/repo", BRANCH,
+                production_repository_id=123, production_authorizer=lambda *args: True)
+        with self.assertRaises(store.StoreError):
+            store.GitHubStore(self.api, "owner/repo", store.STATE_REF,
+                production_repository_id=123)
+        default = store.GitHubStore(self.api, "owner/repo", store.STATE_REF)
+        with self.assertRaises(store.StoreError):
+            default.bootstrap_production(BASE, inert_seed(), "prod-seed")
+        self.assertEqual(self.api.patch_count, 0)
+        self.assertEqual(self.api.blobs, {})
+
+
 if __name__ == "__main__":
     unittest.main()
