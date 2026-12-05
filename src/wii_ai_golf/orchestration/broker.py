@@ -14,9 +14,10 @@ import hmac
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from . import state as model
+from . import cutover
 from . import github_store as storage
 from . import artifact_gateway as gateway
 
@@ -101,11 +102,16 @@ def run_for(principal, request_id):
     return run_prefix(principal) + digest(["acquire", request_id])
 
 
-def operation_for(principal, request_id, action, payload):
+def operation_for(principal, request_id, action, payload, expected_epoch=None):
     # Full payload digest, with a separate durable key prefix for detecting
     # conflicting request-ID reuse. IDs fit the model's 128-character bound.
     prefix = "op-" + digest([principal.identity, request_id])[:32] + "-"
-    return prefix, prefix + digest([action, payload])
+    fingerprint = [action, payload] if expected_epoch is None else [action, payload, expected_epoch]
+    return prefix, prefix + digest(fingerprint)
+
+
+def valid_worker_epoch(value):
+    return type(value) is int and 0 < value < 2**63 and value % 2 == 1
 
 
 def fields(payload, required, optional=()):
@@ -124,7 +130,8 @@ class Broker:
     The host must serialize this broker with any future external effects.
     """
     def __init__(self, store, credentials, *, clock=None, reviewer=None, inspector=None,
-                 publication_observer=None, hot=False, history_cursor_key=None):
+                 publication_observer=None, hot=False, history_cursor_key=None,
+                 cutover_authorizer=None):
         require(type(hot) is bool, "invalid store mode")
         require(history_cursor_key is None or (type(history_cursor_key) is bytes
                 and 32 <= len(history_cursor_key) <= 128), "invalid cursor key")
@@ -136,6 +143,9 @@ class Broker:
         self._reviewer = reviewer
         self._inspector = inspector
         self._publication_observer = publication_observer
+        require(cutover_authorizer is None or callable(cutover_authorizer),
+                "invalid cutover authorizer")
+        self._cutover_authorizer = cutover_authorizer
         self._lock = threading.RLock()
 
     def _read(self):
@@ -165,7 +175,7 @@ class Broker:
         return sorted(principal.roles)
 
     def _candidates(self, current, principal, now):
-        if principal.read_only:
+        if principal.read_only or not model.dispatch_allowed(current, "acquire"):
             return []
         return [k for k in model.dispatch_candidates(current, self._roles(principal), now)
                 if k != model.MANAGER or principal.manager]
@@ -195,10 +205,17 @@ class Broker:
         require(not self._hot, "hot capacity wire unavailable")
         return storage.capacity_report(self._store.read())
 
-    def hot_capacity(self, token):
+    def hot_capacity(self, token, *, wire_version=3):
         principal = self._credentials.authenticate(token)
         require(principal.read_only and self._hot, "hot operator capacity unavailable")
-        return storage.hot_capacity_report(self._store.read_hot())
+        snap = self._store.read_hot()
+        phase = model.dispatch_phase(snap.state)
+        require((phase is not None) == (wire_version == 4), "incompatible dispatch read wire")
+        result = storage.hot_capacity_report(snap)
+        if wire_version == 4:
+            result["wire_version"] = 4
+            result["dispatch"] = _read_dispatch(snap.state["dispatch"])
+        return result
 
     def task_history(self, token, task, *, limit=20, cursor=None):
         """Authenticated read-only view for the single LocalOps interface."""
@@ -207,7 +224,7 @@ class Broker:
         require(not self._hot, "permanent hot history unavailable")
         return self._store.task_history(task, limit=limit, cursor=cursor)
 
-    def hot_history(self, token, project, task, *, limit=20, cursor=None):
+    def hot_history(self, token, project, task, *, limit=20, cursor=None, wire_version=None):
         """Read permanent task history using an authenticated immutable pin.
 
         Only a trusted project-bound endpoint supplies project. A host-owned
@@ -245,6 +262,9 @@ class Broker:
             if snap.manifest["event_counts"].get(task) != row["count"]:
                 raise CursorError("invalid history snapshot")
             position, expires = row["position"], row["expires"]
+        if wire_version is not None:
+            require((model.dispatch_phase(snap.state) is not None) == (wire_version == 4),
+                    "incompatible dispatch history wire")
         page = self._store.hot_task_history(snap, task, limit=limit, position=position)
         next_position = page.pop("next_position")
         page["next_cursor"] = None if next_position is None else encode_cursor(
@@ -291,7 +311,8 @@ class Broker:
             manager_allowed = run["task"] != model.MANAGER or principal.manager
             result["lease"] = {"task": run["task"], "run_id": run_id,
                                "fence": run["fence"], "expires": run["expires"],
-                               "active": run["status"] == "IN_PROGRESS" and role_allowed and manager_allowed}
+                               "active": (run["status"] == "IN_PROGRESS" and role_allowed
+                                          and manager_allowed and model.dispatch_allowed(effective, "renew"))}
         if action == "accept_artifact":
             record = self._artifact(snapshot, op)
             require(record is not None, "artifact acceptance missing")
@@ -321,6 +342,7 @@ class Broker:
                 "durable hot executor required")
         with self._lock:
             snap = self._read()
+            require(model.dispatch_allowed(snap.state, "cancel_publication"), "dispatch frozen")
             require(self._pending(snap) == intent, "exact pending intent required")
             row = self._publication(snap, intent)
             require(row is not None and row["resolution"] is None, "unresolved intent missing")
@@ -350,6 +372,7 @@ class Broker:
                     "durable executor must also be the configured observer")
         with self._lock:
             snap = self._read()
+            require(model.dispatch_allowed(snap.state, "dispatch_publication"), "dispatch frozen")
             require(self._pending(snap) == intent, "exact pending intent required")
             row = self._publication(snap, intent)
             require(row is not None and row["resolution"] is None, "unresolved intent missing")
@@ -358,8 +381,10 @@ class Broker:
                     "accepted artifact and immutable inspector required")
             task, run_id, fence = (record[k] for k in ("task", "run_id", "fence"))
             def revalidate():
-                require(self._read().head == snap.head, "pending queue snapshot changed")
-                current = model.sweep(snap.state, self._now(snap))
+                fresh = self._read()
+                require(fresh.head == snap.head, "pending queue snapshot changed")
+                require(model.dispatch_allowed(fresh.state, "dispatch_publication"), "dispatch frozen")
+                current = model.sweep(fresh.state, self._now(fresh))
                 model.active(current, task, run_id, fence)
                 require(record["goal_sha"] == current["oversight"]["goal_sha"]
                         and record["head"] == current["tasks"][task]["checkpoint"]["head"],
@@ -384,7 +409,124 @@ class Broker:
             executor.send(command)
             return {"attempted": True, "settled": False, "intent": intent}
 
-    def request(self, token, request_id, action, payload):
+    def worker_receipt(self, token, request_id, action, payload, *, expected_epoch=None):
+        """Reconcile an uncertain worker operation without creating a new one.
+
+        A missing receipt is only a negative observation at the pinned head,
+        not proof that a concurrent or in-flight operation cannot commit.
+        """
+        principal = self._credentials.authenticate(token)
+        require(not principal.read_only and not principal.maintenance and principal.roles,
+                "worker principal required")
+        model.ident(request_id)
+        require(type(action) is str and action in _WORKER_MUTATIONS,
+                "unsupported receipt action")
+        require(type(payload) is dict, "invalid receipt payload")
+        require(expected_epoch is None or valid_worker_epoch(expected_epoch), "invalid epoch")
+        prefix, op = operation_for(principal, request_id, action, copy.deepcopy(payload), expected_epoch)
+        snap = self._read()
+        require(self._hot and model.dispatch_phase(snap.state) is not None,
+                "managed dispatch required")
+        now = self._now(snap)
+        prior = self._lookup(snap, "request", prefix)
+        if prior is None:
+            return {"found": False, "head": snap.head,
+                    "durable_revision": snap.state["revision"], "effective_at": now}
+        require(prior["operation"] == op, "request ID reused with different payload")
+        return {"found": True, **self._response(snap, principal, request_id,
+                                                action, op, True, now)}
+
+    def worker_context(self, token, payload, *, expected_epoch=None):
+        """Read the current principal's own effective lease and durable context.
+
+        Empty payload resumes the principal's existing run, never acquires.
+        An explicit task/run/fence verifies the caller's expected lease.
+        Snapshot metadata is pinned; it is not authorization for later writes.
+        """
+        principal = self._credentials.authenticate(token)
+        require(not principal.read_only and not principal.maintenance and principal.roles,
+                "worker principal required")
+        require(type(payload) is dict, "invalid context request")
+        if payload:
+            fields(payload, ("task", "run_id", "fence"))
+        snap = self._read()
+        phase = model.dispatch_phase(snap.state)
+        require(self._hot and phase is not None, "managed dispatch required")
+        require(expected_epoch is None or (valid_worker_epoch(expected_epoch)
+                and phase.epoch == expected_epoch), "dispatch epoch mismatch")
+        now = self._now(snap)
+        effective = model.sweep(snap.state, now)
+        result = {"head": snap.head, "durable_revision": snap.state["revision"],
+                  "effective_at": now, "dispatch": copy.deepcopy(snap.state["dispatch"]),
+                  "publication_pending": self._pending(snap) is not None}
+        if not payload:
+            runs = [(rid, r) for rid, r in effective["runs"].items()
+                    if rid.startswith(run_prefix(principal)) and r["status"] == "IN_PROGRESS"]
+            require(len(runs) <= 1, "ambiguous worker lease")
+            if not runs:
+                return {**result, "idle": True}
+            rid, run = runs[0]
+            payload = {"task": run["task"], "run_id": rid, "fence": run["fence"]}
+        task, run_id, fence = self._owned(effective, principal, payload)
+        require(model.dispatch_allowed(effective, "renew"), "dispatch frozen")
+        row, run = model.active(effective, task, run_id, fence)
+        page = self._store.hot_task_history(snap, task, limit=10)
+        # Scope and checkpoint are durable reviewed task data. Avoid exposing
+        # arbitrary artifact records, other workers' receipts or credentials.
+        result.update({"idle": False, "lease": {"task": task, "run_id": run_id,
+                       "fence": fence, "expires": run["expires"], "active": True},
+                       "task": copy.deepcopy(row),
+                       "dependencies": {key: effective["tasks"][key]["status"]
+                                        for key in row["dependencies"]},
+                       "history": [{k: event[k] for k in ("sequence", "kind", "revision",
+                                                           "operation", "clock", "source_commit")}
+                                   for event in page["events"]],
+                       "history_count": page["event_count"]})
+        if task == model.MANAGER:
+            result["queue"] = {key: copy.deepcopy(value)
+                               for key, value in effective["tasks"].items()}
+            result["holds"] = copy.deepcopy(effective["holds"])
+            result["oversight"] = copy.deepcopy(effective["oversight"])
+        return result
+
+    def transition_cutover(self, target, approval, observation, *, plan=None):
+        """Host-only disposable rehearsal, not a worker request or production grant.
+
+        The trusted authorizer verifies actual capability observations and
+        operator approval for this exact repository, ref, tip and transition.
+        Pending publication must be independently cancelled/settled first:
+        moving its pinned queue head could invalidate a durable send marker.
+        On uncertain writes reconcile the durable receipt; never blindly retry.
+        """
+        require(self._hot and self._cutover_authorizer is not None,
+                "host cutover authorization unavailable")
+        require(type(approval) is cutover.Approval and type(observation) is cutover.Observation,
+                "verified host inputs required")
+        plan = copy.deepcopy(plan)
+        with self._lock:
+            snap = self._read()
+            require(observation.head == snap.head and approval.head == snap.head,
+                    "cutover snapshot changed")
+            require(self._pending(snap) is None and observation.v3_pending == 0,
+                    "pending publication must settle before cutover")
+            # The trusted callback is independent of ordinary worker/maintenance
+            # roles. It must verify actual external freeze and revocation.
+            require(self._cutover_authorizer(approval, observation, self._store.prefix,
+                                            self._store.branch, copy.deepcopy(snap),
+                                            copy.deepcopy(plan)) is True,
+                    "operator cutover authorization denied")
+            try:
+                proposed = model.propose_cutover(snap.state, target, approval,
+                                                  observation, self._now(snap), plan=plan)
+            except cutover.CutoverError as exc:
+                raise AdmissionError("invalid cutover transition") from exc
+            fingerprint = digest([self._store.prefix, self._store.branch, target,
+                                  asdict(approval), asdict(observation), plan])
+            return self._store.publish_hot(snap, "cutover-" + fingerprint, fingerprint,
+                                           lambda state, cold_exists: proposed)
+
+    def request(self, token, request_id, action, payload, *, require_managed=False,
+                expected_epoch=None):
         """Authenticate, validate, transition and persist metadata; never source IO."""
         principal = self._credentials.authenticate(token)
         require(not principal.read_only, "read-only principal cannot mutate")
@@ -395,10 +537,14 @@ class Broker:
         require(type(payload) is dict, "invalid request")
         # Snapshot input prevents callback or caller mutation during admission.
         payload = copy.deepcopy(payload)
-        prefix, op = operation_for(principal, request_id, action, payload)
+        require(expected_epoch is None or (valid_worker_epoch(expected_epoch)
+                and require_managed), "invalid epoch")
+        prefix, op = operation_for(principal, request_id, action, payload, expected_epoch)
         with self._lock:
             snap = self._read()
             current = snap.state
+            require(not require_managed or (self._hot and model.dispatch_phase(current) is not None),
+                    "managed dispatch required")
             now = self._now(snap)
             if self._hot:
                 prior = self._lookup(snap, "request", prefix)
@@ -416,6 +562,12 @@ class Broker:
                 # A receipt is historical, not a fresh grant. Authentication
                 # still applies; replay does not renew an expired lease.
                 return self._response(snap, principal, request_id, action, op, True, now)
+            # Check the same pinned state used by publish_hot CAS, never a
+            # separate preflight. Historical receipts above remain readable.
+            if expected_epoch is not None:
+                require(model.dispatch_phase(current).epoch == expected_epoch,
+                        "dispatch epoch mismatch")
+            require(model.dispatch_allowed(current, action), "dispatch frozen")
             pending = self._pending(snap)
             require(pending is None or action == "resolve_publication",
                     "unresolved publication; queue frozen")
@@ -556,7 +708,8 @@ class Broker:
                 # The authorized proposal is pinned to snap; publish_hot checks
                 # equality of that root and uses a non-forced ref CAS.
                 receipt = self._store.publish_hot(
-                    snap, op, digest([principal.identity, request_id, action, payload]),
+                    snap, op, digest([principal.identity, request_id, action, payload]
+                                     + ([] if expected_epoch is None else [expected_epoch])),
                     lambda state, cold_exists: proposed,
                     artifact=artifact, publication=publication)
             else:
@@ -619,9 +772,20 @@ def _read_subset(row, keys):
     return {key: row[key] for key in keys}
 
 
+def _read_dispatch(row):
+    phase = cutover.PhaseRecord(**row)
+    cutover.validate(phase)
+    return {"phase": phase.phase, "epoch": phase.epoch,
+            "new_work_frozen": not cutover.allows(phase, "v3", "acquire")}
+
+
 def _operator_status(view, *, hot=False, wire_version=2):
     """Explicit allowlist matching the corresponding LocalOps wire."""
     state = view["state"]
+    # Older operator wires encode only publication freeze. Do not misrepresent
+    # managed authority as healthy until a compatible LocalOps wire is agreed.
+    require(("dispatch" in state) == (hot and wire_version == 4),
+            "incompatible managed dispatch read wire")
     require(state["version"] == (3 if hot else 2), "unsupported read wire source version")
     require(view["manager_authorized"] is False and view["eligible"] == [],
             "operator-only projection required")
@@ -644,8 +808,10 @@ def _operator_status(view, *, hot=False, wire_version=2):
     pending = view["publication_pending"]
     result["publications"] = {} if pending is None else {
         pending: {"resolution": view["publications"][pending]["resolution"]}}
-    if hot and wire_version == 3:
-        result["wire_version"] = 3
+    if hot and wire_version in (3, 4):
+        result["wire_version"] = wire_version
+        if wire_version == 4:
+            result["dispatch"] = _read_dispatch(state["dispatch"])
         result["publication_supported"] = True
         result["queue_frozen"] = pending is not None
     elif hot:
@@ -685,6 +851,11 @@ def _operator_history(page, *, hot=False, wire_version=2):
             safe = {"resolution": _read_subset(data["resolution"], ("observed_head",))}
         elif kind == "oversight_changed":
             safe = _read_subset(data, ("epoch",))
+        elif hot and wire_version == 4 and kind == "dispatch_changed":
+            safe = {"before": None if data["before"] is None else _read_dispatch(data["before"]),
+                    "after": _read_dispatch(data["after"])}
+        elif hot and wire_version == 4 and kind == "holds_transferred":
+            safe = {"removed_count": len(data["removed"])}
         else:
             raise AdmissionError("unsupported read history event")
         row["data"] = safe
@@ -749,6 +920,8 @@ class OperatorReadEndpoint:
             return error(404, "not found")
         route = target[len(self._prefix):]
         try:
+            if route.startswith("/read-v4/"):
+                return self._hot_route(route[len("/read-v4"):], token, wire_version=4)
             if route.startswith("/read-v3/"):
                 return self._hot_route(route[len("/read-v3"):], token, wire_version=3)
             if route.startswith("/read-v2/"):
@@ -797,8 +970,8 @@ class OperatorReadEndpoint:
             return self._reply(200, _operator_status(self._broker.status(token), hot=True,
                                                     wire_version=wire_version))
         if route == "/capacity":
-            if wire_version == 3:
-                return self._reply(200, self._broker.hot_capacity(token))
+            if wire_version in (3, 4):
+                return self._reply(200, self._broker.hot_capacity(token, wire_version=wire_version))
             return error(503, "capacity unavailable")
         path, mark, query = route.partition("?")
         parts = path.split("/")
@@ -818,5 +991,87 @@ class OperatorReadEndpoint:
         if not 1 <= limit <= 50:
             return error(400, "invalid query")
         page = self._broker.hot_history(token, self._project, parts[2],
-                                        limit=limit, cursor=values.get("cursor"))
+                                        limit=limit, cursor=values.get("cursor"), wire_version=wire_version)
         return self._reply(200, _operator_history(page, hot=True, wire_version=wire_version))
+
+
+_WORKER_BODY_LIMIT = 64 * 1024
+_WORKER_MUTATIONS = frozenset(("acquire", "renew", "finish", "manager_pass"))
+_WORKER_ACTIONS = _WORKER_MUTATIONS | {"context", "receipt"}
+
+
+class WorkerEndpoint:
+    """Project-bound authenticated worker RPC seam; no listener or credentials.
+
+    A trusted host must enforce verified TLS, framing/header limits, deadlines,
+    per-worker credential provisioning and rate limits. The broker alone owns
+    the store and admission logic. No maintenance, publication, activation or
+    arbitrary GitHub method is exposed. Only managed hot queues are accepted.
+    """
+
+    def __init__(self, project, broker, *, wire_version=1):
+        require(type(project) is str and _READ_PROJECT.fullmatch(project),
+                "invalid worker endpoint project")
+        require(type(wire_version) is int and wire_version in (1, 2), "invalid worker wire")
+        self._wire_version = wire_version
+        require(isinstance(broker, Broker) and broker._hot, "hot broker required")
+        self._target = "/v3/projects/" + project + "/worker-v" + str(wire_version)
+        self._broker = broker
+
+    def handle(self, method, target, authorization, body):
+        reply = OperatorReadEndpoint._reply
+        def error(code, message):
+            return reply(code, {"error": message})
+        if method != "POST":
+            return error(405, "method not allowed")
+        if type(target) is not str or target != self._target:
+            return error(404, "not found")
+        if (type(authorization) is not str or len(authorization) > 519
+                or not authorization.startswith("Bearer ")):
+            return error(401, "authentication required")
+        token = authorization[7:]
+        try:
+            principal = self._broker._credentials.authenticate(token)
+        except AdmissionError:
+            return error(401, "authentication required")
+        if principal.read_only or principal.maintenance or not principal.roles:
+            return error(403, "worker principal required")
+        if type(body) is not bytes or len(body) > _WORKER_BODY_LIMIT:
+            return error(413, "invalid request size")
+        try:
+            request = storage.decode(body.decode("utf-8", errors="strict"))
+            required = ("request_id", "action", "payload")
+            if self._wire_version == 2:
+                required += ("expected_epoch",)
+            fields(request, required)
+            epoch = request.get("expected_epoch")
+            if self._wire_version == 2:
+                require(valid_worker_epoch(epoch), "invalid epoch")
+            model.ident(request["request_id"])
+            action = request["action"]
+            require(type(action) is str and action in _WORKER_ACTIONS, "unsupported action")
+            require(type(request["payload"]) is dict, "invalid payload")
+        except (AdmissionError, model.LeaseError, storage.StoreError, UnicodeError):
+            return error(400, "invalid request")
+        try:
+            if action == "context":
+                result = self._broker.worker_context(token, request["payload"], expected_epoch=epoch)
+            elif action == "receipt":
+                fields(request["payload"], ("action", "payload"))
+                result = self._broker.worker_receipt(token, request["request_id"],
+                                                     request["payload"]["action"],
+                                                     request["payload"]["payload"],
+                                                     expected_epoch=epoch)
+            else:
+                result = self._broker.request(token, request["request_id"], action,
+                                              request["payload"], require_managed=True,
+                                              expected_epoch=epoch)
+            return reply(200, result)
+        except storage.UncertainWrite:
+            return error(503, "outcome uncertain; reconcile original request")
+        except storage.Conflict:
+            return error(409, "snapshot changed; reread before retry")
+        except (AdmissionError, model.LeaseError):
+            return error(403, "request denied")
+        except Exception:
+            return error(503, "response unavailable; reconcile before retry")

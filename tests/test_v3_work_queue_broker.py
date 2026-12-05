@@ -401,6 +401,391 @@ class HotBrokerTests(unittest.TestCase):
         lease = self.req(who, request_id, "acquire")["lease"]
         return {k: lease[k] for k in ("task", "run_id", "fence")}
 
+    def cutover_broker(self, authorize=True):
+        return b.Broker(self.store, self.credentials, hot=True, clock=lambda: self.now,
+                        reviewer=lambda *args: self.allow_review,
+                        cutover_authorizer=lambda *args: authorize)
+
+    def cutover_inputs(self, target, **changes):
+        from dataclasses import replace
+        from wii_ai_golf.orchestration import cutover as c
+        snap = self.store.read_hot()
+        phase = model.dispatch_phase(snap.state) or c.PhaseRecord()
+        obs = c.Observation(snap.head, snap.state["oversight"]["goal_sha"],
+                            "c" * 64, 0, sum(r["status"] == "IN_PROGRESS"
+                                             for r in snap.state["runs"].values()),
+                            0, 0, True, True, True, True)
+        obs = replace(obs, **changes)
+        return c.Approval(phase.phase, target, phase.epoch, obs.head,
+                          obs.goal, obs.manifest), obs
+
+    def worker_endpoint_request(self, who, action, request_id="worker", payload=None):
+        endpoint = b.WorkerEndpoint("wii-golf", self.broker)
+        code, _, raw = endpoint.handle(
+            "POST", "/v3/projects/wii-golf/worker-v1", "Bearer " + self.tokens[who],
+            json.dumps({"request_id": request_id, "action": action,
+                        "payload": {} if payload is None else payload}).encode())
+        return code, json.loads(raw)
+
+    def activate_worker_queue(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.broker = self.cutover_broker()
+        for phase in (c.V2_DRAINING, c.BOTH_FROZEN, c.V3_ACTIVE):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        self.reopen()
+
+    def test_managed_read_v4_is_explicit_and_read_only(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.activate_worker_queue()
+        self.broker._history_cursor_key = b"k" * 32
+        endpoint = b.OperatorReadEndpoint("wii-golf", self.broker)
+        root = "/v3/projects/wii-golf"
+        auth = "Bearer " + self.tokens["r"]
+        def read(path, authorization=auth):
+            code, _, raw = endpoint.handle("GET", root + path, authorization)
+            return code, json.loads(raw)
+        patches = self.api.patch_count
+        for path in ("/status", "/read-v2/status", "/read-v3/status",
+                     "/read-v3/capacity", "/read-v3/tasks/S000-MANAGER/history"):
+            self.assertEqual(read(path)[0], 503)
+        code, status = read("/read-v4/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(status["dispatch"], {"phase": "V3_ACTIVE", "epoch": 1,
+                                               "new_work_frozen": False})
+        self.assertEqual(status["eligible"], [])
+        self.assertFalse(status["manager_authorized"])
+        code, capacity = read("/read-v4/capacity")
+        self.assertEqual(code, 200)
+        self.assertEqual(capacity["wire_version"], 4)
+        self.assertEqual(capacity["dispatch"], status["dispatch"])
+        code, history = read("/read-v4/tasks/S000-MANAGER/history")
+        self.assertEqual(code, 200)
+        changed = [e for e in history["events"] if e["kind"] == "dispatch_changed"]
+        self.assertTrue(changed)
+        self.assertNotIn("manifest", json.dumps(changed))
+        self.assertEqual(read("/read-v4/status", "Bearer " + self.tokens["a"])[0], 403)
+        self.assertEqual(self.api.patch_count, patches)
+        self.broker = self.cutover_broker()
+        self.broker.transition_cutover(c.V3_DRAINING, *self.cutover_inputs(
+            c.V3_DRAINING, v3_dispatch_revoked=False))
+        endpoint = b.OperatorReadEndpoint("wii-golf", self.broker)
+        code, status = read("/read-v4/status")
+        self.assertEqual(code, 200)
+        self.assertTrue(status["dispatch"]["new_work_frozen"])
+        self.assertFalse(status["queue_frozen"])
+
+    def worker_v2(self, who, action, request_id, epoch, payload=None):
+        endpoint = b.WorkerEndpoint("wii-golf", self.broker, wire_version=2)
+        code, _, raw = endpoint.handle(
+            "POST", "/v3/projects/wii-golf/worker-v2", "Bearer " + self.tokens[who],
+            json.dumps({"request_id": request_id, "action": action,
+                        "payload": {} if payload is None else payload,
+                        "expected_epoch": epoch}).encode())
+        return code, json.loads(raw)
+
+    def test_worker_v2_epoch_admission_and_receipt_binding(self):
+        self.activate_worker_queue()
+        patches = self.api.patch_count
+        for epoch in (3, 2, True, None, "1"):
+            code, _ = self.worker_v2("a", "acquire", "epoch-claim", epoch)
+            self.assertEqual(code, 403 if epoch == 3 else 400)
+        self.assertEqual(self.api.patch_count, patches)
+        code, claim = self.worker_v2("a", "acquire", "epoch-claim", 1)
+        self.assertEqual(code, 200)
+        lease = {k: claim["lease"][k] for k in ("task", "run_id", "fence")}
+        patches = self.api.patch_count
+        for action, payload in (
+                ("renew", lease),
+                ("finish", {**lease, "outcome": "OPEN", "progress": progress()}),
+                ("manager_pass", {}), ("context", {})):
+            self.assertEqual(self.worker_v2("a", action, "stale-" + action, 3, payload)[0], 403)
+        self.assertEqual(self.api.patch_count, patches)
+        receipt = {"action": "acquire", "payload": {}}
+        self.assertEqual(self.worker_v2("a", "receipt", "epoch-claim", 3, receipt)[0], 403)
+        code, recovered = self.worker_v2("a", "receipt", "epoch-claim", 1, receipt)
+        self.assertEqual(code, 200)
+        self.assertTrue(recovered["found"])
+        self.assertEqual(recovered["lease"], claim["lease"])
+        self.assertEqual(self.api.patch_count, patches)
+        self.assertEqual(self.worker_v2("a", "renew", "epoch-renew", 1, lease)[0], 200)
+
+    def test_worker_v2_old_receipt_after_rollback_and_reactivation(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.activate_worker_queue()
+        code, claim = self.worker_v2("a", "acquire", "old-epoch", 1)
+        self.assertEqual(code, 200)
+        lease = {k: claim["lease"][k] for k in ("task", "run_id", "fence")}
+        self.broker = self.cutover_broker()
+        self.broker.transition_cutover(c.V3_DRAINING, *self.cutover_inputs(
+            c.V3_DRAINING, v3_dispatch_revoked=False))
+        self.assertEqual(self.worker_v2("a", "finish", "drain", 1,
+            {**lease, "outcome": "OPEN", "progress": progress()})[0], 200)
+        for phase in (c.ROLLBACK_FROZEN, c.V2_ACTIVE, c.V2_DRAINING,
+                      c.BOTH_FROZEN, c.V3_ACTIVE):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        self.reopen()
+        self.assertEqual(model.dispatch_phase(self.store.read_hot().state).epoch, 3)
+        patches = self.api.patch_count
+        self.assertEqual(self.worker_v2("a", "acquire", "late-old-epoch", 1)[0], 403)
+        code, historical = self.worker_v2("a", "receipt", "old-epoch", 1,
+                                          {"action": "acquire", "payload": {}})
+        self.assertEqual(code, 200)
+        self.assertTrue(historical["found"])
+        self.assertFalse(historical["lease"]["active"])
+        self.assertEqual(self.api.patch_count, patches)
+        code, fresh = self.worker_v2("a", "acquire", "new-epoch", 3)
+        self.assertEqual(code, 200)
+        self.assertTrue(fresh["lease"]["active"])
+
+    def test_worker_endpoint_claim_resume_finish_and_replay(self):
+        self.activate_worker_queue()
+        code, idle = self.worker_endpoint_request("m", "context")
+        self.assertEqual(code, 200)
+        self.assertTrue(idle["idle"])
+        code, claim = self.worker_endpoint_request("m", "acquire", "manager-auto")
+        self.assertEqual(code, 200)
+        self.assertEqual(claim["lease"]["task"], model.MANAGER)
+        code, context = self.worker_endpoint_request("m", "context")
+        self.assertEqual(code, 200)
+        self.assertIn("queue", context)
+        self.assertIn("checkpoint", context["task"])
+        self.assertTrue(context["history"])
+        self.assertEqual(context["lease"], claim["lease"])
+        code, claim = self.worker_endpoint_request("a", "acquire", "worker-auto")
+        self.assertEqual(code, 200)
+        lease = {k: claim["lease"][k] for k in ("task", "run_id", "fence")}
+        self.reopen()
+        code, context = self.worker_endpoint_request("a", "context")
+        self.assertEqual(code, 200)
+        self.assertEqual(context["lease"], claim["lease"])
+        self.assertNotIn("queue", context)
+        self.assertEqual(self.worker_endpoint_request("b", "context", payload=lease)[0], 403)
+        self.assertEqual(self.worker_endpoint_request("b", "renew", payload=lease)[0], 403)
+        self.now += 1
+        self.assertEqual(self.worker_endpoint_request("a", "renew", "heartbeat", lease)[0], 200)
+        self.assertEqual(self.worker_endpoint_request("a", "finish", "done",
+                         {**lease, "outcome": "CLOSED", "progress": progress()})[0], 200)
+        patches = self.api.patch_count
+        code, replay = self.worker_endpoint_request("a", "acquire", "worker-auto")
+        self.assertEqual(code, 200)
+        self.assertTrue(replay["replayed"])
+        self.assertFalse(replay["lease"]["active"])
+        self.assertEqual(patches, self.api.patch_count)
+
+    def test_worker_receipt_reconciles_without_issuing_new_work(self):
+        self.activate_worker_queue()
+        payload = {"action": "acquire", "payload": {}}
+        patches = self.api.patch_count
+        code, missing = self.worker_endpoint_request("a", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertFalse(missing["found"])
+        self.assertEqual(self.api.patch_count, patches)
+        code, claim = self.worker_endpoint_request("a", "acquire", "claim-id")
+        self.assertEqual(code, 200)
+        self.reopen()
+        patches = self.api.patch_count
+        code, receipt = self.worker_endpoint_request("a", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertTrue(receipt["found"])
+        self.assertTrue(receipt["replayed"])
+        self.assertEqual(receipt["lease"], claim["lease"])
+        code, other = self.worker_endpoint_request("b", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertFalse(other["found"])
+        self.assertEqual(self.worker_endpoint_request(
+            "a", "receipt", "claim-id", {"action": "acquire", "payload": {"changed": True}})[0], 403)
+        self.assertEqual(self.worker_endpoint_request(
+            "a", "receipt", "claim-id", {"action": "sweep", "payload": {}})[0], 403)
+        self.now = claim["lease"]["expires"]
+        code, expired = self.worker_endpoint_request("a", "receipt", "claim-id", payload)
+        self.assertEqual(code, 200)
+        self.assertFalse(expired["lease"]["active"])
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_worker_endpoint_denies_legacy_frozen_and_maintenance(self):
+        from wii_ai_golf.orchestration import cutover as c
+        patches = self.api.patch_count
+        self.assertEqual(self.worker_endpoint_request("a", "acquire")[0], 403)
+        self.assertEqual(self.worker_endpoint_request("a", "context")[0], 403)
+        self.assertEqual(self.api.patch_count, patches)
+        self.broker = self.cutover_broker()
+        self.broker.transition_cutover(c.V2_DRAINING, *self.cutover_inputs(c.V2_DRAINING))
+        patches = self.api.patch_count
+        self.assertEqual(self.worker_endpoint_request("a", "acquire")[0], 403)
+        self.assertEqual(self.worker_endpoint_request("s", "acquire")[0], 403)
+        self.assertEqual(self.worker_endpoint_request("r", "acquire")[0], 403)
+        for action in ("sweep", "transition_cutover", "dispatch_publication",
+                       "prepare_publication", "accept_artifact", "resolve_publication"):
+            self.assertEqual(self.worker_endpoint_request("a", action)[0], 400)
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_worker_endpoint_strict_wire_and_no_secret_echo(self):
+        self.activate_worker_queue()
+        endpoint = b.WorkerEndpoint("wii-golf", self.broker)
+        target = "/v3/projects/wii-golf/worker-v1"
+        auth = "Bearer " + self.tokens["a"]
+        valid = b'{"request_id":"x","action":"acquire","payload":{}}'
+        cases = [
+            ("GET", target, auth, valid, 405),
+            ("POST", target + "?x", auth, valid, 404),
+            ("POST", target, "Bearer " + "x"*40, valid, 401),
+            ("POST", target, auth, b"x"*65537, 413),
+            ("POST", target, auth, b"\\xff", 400),
+            ("POST", target, auth, b'{"request_id":"x","request_id":"y","action":"acquire","payload":{}}', 400),
+            ("POST", target, auth, b'{"request_id":"x","action":"acquire","payload":{"now":NaN}}', 400),
+            ("POST", target, auth, b'{"request_id":"x","action":"acquire","payload":{},"role":"S000"}', 400),
+        ]
+        patches = self.api.patch_count
+        for method, route, header, raw, expected in cases:
+            code, _, output = endpoint.handle(method, route, header, raw)
+            self.assertEqual(code, expected)
+            self.assertNotIn(self.tokens["a"].encode(), output)
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_shadow_activation_transfers_only_reviewed_holds(self):
+        from wii_ai_golf.orchestration import cutover as c
+        from dataclasses import replace
+        self.api = FakeGit()
+        self.store = storage.GitHubStore(self.api, "owner/repo", BRANCH)
+        seed = initial()
+        for row in seed["tasks"].values():
+            row["status"] = "BLOCKED"
+        seed["holds"] = { "V2-" + k: {"paths": row["paths"], "resources": row["resources"]}
+                          for k, row in seed["tasks"].items() if k != model.MANAGER}
+        self.store.bootstrap_test(BASE, seed, "shadow")
+        self.store.initialize_hot(self.store.read(), "hot-init")
+        self.broker = self.cutover_broker()
+        for phase in (c.V2_DRAINING, c.BOTH_FROZEN):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        plan = {"evidence_sha256": "e"*64,
+                "holds": {"V2-a": "TRANSFER", "V2-b": "RETAIN"},
+                "open": {"a": {"priority": 1, "dependencies": []}}}
+        approval, obs = self.cutover_inputs(c.V3_ACTIVE)
+        obs = replace(obs, manifest=model.activation_plan_digest(plan))
+        approval = replace(approval, manifest=obs.manifest)
+        patches = self.api.patch_count
+        with self.assertRaises(model.LeaseError):
+            self.broker.transition_cutover(c.V3_ACTIVE, approval, obs)
+        for modified in (
+                {**plan, "holds": {"V2-a": "TRANSFER"}},
+                {**plan, "holds": {"V2-a": "TRANSFER", "V2-b": "TRANSFER"}},
+                {**plan, "open": {"a": {"priority": 1, "dependencies": ["b"]}}}):
+            with self.assertRaises(model.LeaseError):
+                self.broker.transition_cutover(c.V3_ACTIVE, approval, obs, plan=modified)
+            pin = model.activation_plan_digest(modified)
+            with self.assertRaises(model.LeaseError):
+                self.broker.transition_cutover(c.V3_ACTIVE, replace(approval, manifest=pin),
+                                               replace(obs, manifest=pin), plan=modified)
+        self.assertEqual(self.api.patch_count, patches)
+        self.broker.transition_cutover(c.V3_ACTIVE, approval, obs, plan=plan)
+        self.reopen()
+        snap = self.store.read_hot()
+        self.assertEqual(snap.state["holds"], {"V2-b": seed["holds"]["V2-b"]})
+        self.assertEqual(snap.state["tasks"]["b"]["status"], "BLOCKED")
+        self.assertEqual(snap.state["tasks"]["a"]["priority"], 1)
+        self.assertEqual(self.claim("m", "manager-shadow")["task"], model.MANAGER)
+        self.assertEqual(self.claim("a", "worker-shadow")["task"], "a")
+        events = self.store.hot_task_history(snap, model.MANAGER, limit=50)["events"]
+        transferred = [e["data"] for e in events if e["kind"] == "holds_transferred"]
+        self.assertEqual(transferred, [{"removed": {"V2-a": seed["holds"]["V2-a"]},
+                                        "manifest": obs.manifest}])
+
+    def test_cutover_persists_freeze_restart_and_reopens_only_after_activation(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.broker = self.cutover_broker()
+        for phase in (c.V2_DRAINING, c.BOTH_FROZEN):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+            self.reopen()
+            self.assertEqual(model.dispatch_phase(self.store.read_hot().state).phase, phase)
+            self.assertEqual(self.broker.status(self.tokens["m"])["eligible"], [])
+            patches = self.api.patch_count
+            with self.assertRaises(b.AdmissionError):
+                self.req("m", "frozen-" + phase, "acquire")
+            self.assertEqual(self.api.patch_count, patches)
+            self.broker = self.cutover_broker()
+        self.broker.transition_cutover(c.V3_ACTIVE, *self.cutover_inputs(c.V3_ACTIVE))
+        self.reopen()
+        manager = self.claim("m", "activated")
+        self.assertEqual(manager["task"], model.MANAGER)
+        snap = self.store.read_hot()
+        page = self.store.hot_task_history(snap, model.MANAGER, limit=50)
+        transitions = [e["data"]["after"]["phase"] for e in page["events"]
+                       if e["kind"] == "dispatch_changed"]
+        self.assertEqual(transitions, [c.V3_ACTIVE, c.BOTH_FROZEN, c.V2_DRAINING])
+
+    def test_cutover_denies_worker_approval_and_stale_snapshot(self):
+        from dataclasses import replace
+        from wii_ai_golf.orchestration import cutover as c
+        approval, obs = self.cutover_inputs(c.V2_DRAINING)
+        patches = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            self.req("s", "unauthorized", "transition_cutover", {})
+        with self.assertRaises(b.AdmissionError):
+            self.broker.transition_cutover(c.V2_DRAINING, approval, obs)
+        with self.assertRaises(b.AdmissionError):
+            self.cutover_broker(False).transition_cutover(c.V2_DRAINING, approval, obs)
+        with self.assertRaises(b.AdmissionError):
+            self.cutover_broker().transition_cutover(
+                c.V2_DRAINING, replace(approval, head="d"*40), obs)
+        with self.assertRaises(model.LeaseError):
+            self.cutover_broker().transition_cutover(
+                c.V2_DRAINING, approval, replace(obs, v3_active=1))
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_cutover_rollback_drains_active_leases_and_preserves_replay(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.broker = self.cutover_broker()
+        for phase in (c.V2_DRAINING, c.BOTH_FROZEN, c.V3_ACTIVE):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        manager = self.claim("m", "manager")
+        specialist = self.claim("a", "specialist")
+        self.broker.transition_cutover(c.V3_DRAINING,
+                                      *self.cutover_inputs(c.V3_DRAINING,
+                                                           v3_dispatch_revoked=False))
+        self.reopen()
+        self.assertEqual(self.broker.status(self.tokens["m"])["eligible"], [])
+        with self.assertRaises(b.AdmissionError):
+            self.req("b", "new-claim", "acquire")
+        with self.assertRaises(b.AdmissionError):
+            self.req("m", "manager-mutation", "manager_pass", {})
+        with self.assertRaises(b.AdmissionError):
+            self.req("a", "artifact", "accept_artifact", {})
+        with self.assertRaises(b.AdmissionError):
+            self.cutover_broker().transition_cutover(c.ROLLBACK_FROZEN,
+                                                     *self.cutover_inputs(c.ROLLBACK_FROZEN))
+        self.req("m", "drain-manager", "finish", {**manager, "outcome": "OPEN",
+                                                 "progress": progress()})
+        self.req("a", "drain-worker", "finish", {**specialist, "outcome": "CLOSED",
+                                                 "progress": progress()})
+        self.broker = self.cutover_broker()
+        for phase in (c.ROLLBACK_FROZEN, c.V2_ACTIVE):
+            self.broker.transition_cutover(phase, *self.cutover_inputs(phase))
+        self.reopen()
+        self.assertEqual(model.dispatch_phase(self.store.read_hot().state).epoch, 2)
+        patches = self.api.patch_count
+        replay = self.req("a", "specialist", "acquire")
+        self.assertTrue(replay["replayed"])
+        self.assertFalse(replay["lease"]["active"])
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_managed_dispatch_cannot_be_silently_removed_or_reported_healthy(self):
+        from wii_ai_golf.orchestration import cutover as c
+        self.cutover_broker().transition_cutover(c.V2_DRAINING,
+                                                 *self.cutover_inputs(c.V2_DRAINING))
+        snap = self.store.read_hot()
+        def strip(state, cold_exists):
+            state.pop("dispatch")
+            state["revision"] += 1
+            return state
+        patches = self.api.patch_count
+        with self.assertRaises(storage.StoreError):
+            self.store.publish_hot(snap, "ordinary-operation", "d"*64, strip)
+        self.assertEqual(self.api.patch_count, patches)
+        endpoint = b.OperatorReadEndpoint("wii-golf", self.broker)
+        code, _, _ = endpoint.handle("GET", "/v3/projects/wii-golf/read-v3/status",
+                                     "Bearer " + self.tokens["r"])
+        self.assertEqual(code, 503)
+
     def test_reopen_terminal_replay_and_conflicting_request(self):
         a = self.claim("a", "claim")
         self.now = 121

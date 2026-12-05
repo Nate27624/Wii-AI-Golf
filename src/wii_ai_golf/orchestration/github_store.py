@@ -610,6 +610,14 @@ def append_task_events(index, root, counts, before, after, operation, source_com
         emit(task, kind, data)
     if before["oversight"] != after["oversight"]:
         emit(model.MANAGER, "oversight_changed", after["oversight"])
+    if before.get("dispatch") != after.get("dispatch"):
+        emit(model.MANAGER, "dispatch_changed", {"before": before.get("dispatch"),
+                                                 "after": after["dispatch"]})
+        if before.get("holds", {}) != after.get("holds", {}):
+            emit(model.MANAGER, "holds_transferred", {
+                "removed": {k: v for k, v in before["holds"].items()
+                            if k not in after["holds"]},
+                "manifest": after["dispatch"]["manifest"]})
     return root, counts
 
 
@@ -674,6 +682,35 @@ def indexed_hot_transition(manifest, index, operation, digest, transition, *,
     proposed = transition(copy.deepcopy(state),
                           lambda key: index.get(root, "run", key) is not None)
     model.validate(proposed)
+    if proposed.get("dispatch") != state.get("dispatch"):
+        check(manifest["format"] == HOT_HISTORY_FORMAT and pending is None
+              and artifact is None and publication is None
+              and re.fullmatch(r"cutover-[0-9a-f]{64}", operation)
+              and "dispatch" in proposed,
+              "managed dispatch change requires dedicated settled transition")
+        expected = state
+        if (state["tasks"] != proposed["tasks"] or state["holds"] != proposed["holds"]):
+            # Reconstruct and validate the sole permitted activation delta.
+            # The trusted broker separately binds the actual evidence digest
+            # and original plan to the authorized manifest and operation.
+            from . import cutover
+            check(model.dispatch_phase(state) is not None
+                  and model.dispatch_phase(state).phase == cutover.BOTH_FROZEN
+                  and model.dispatch_phase(proposed).phase == cutover.V3_ACTIVE,
+                  "scope transfer only at activation")
+            opening = {k: {"priority": v["priority"], "dependencies": v["dependencies"]}
+                       for k, v in proposed["tasks"].items()
+                       if k in state["tasks"] and k != model.MANAGER
+                       and state["tasks"][k]["status"] == "BLOCKED" and v["status"] == "OPEN"}
+            plan = {"evidence_sha256": "0" * 64, "open": opening,
+                    "holds": {k: "RETAIN" if k in proposed["holds"] else "TRANSFER"
+                              for k in state["holds"]}}
+            expected = model.activate_shadow(state, plan)
+        check({k: v for k, v in proposed.items() if k not in ("dispatch", "revision", "clock")}
+              == {k: v for k, v in expected.items() if k not in ("dispatch", "revision", "clock")},
+              "unapproved phase transition delta")
+    elif "dispatch" in state:
+        check(state["holds"] == proposed["holds"], "hold transfer requires cutover")
     check(proposed["version"] == 3 and proposed["revision"] == state["revision"] + 1
           and all(proposed["archived_fences"].get(k) == v
                   for k, v in state["archived_fences"].items())
