@@ -315,7 +315,67 @@ def dispatch_allowed(state, operation):
     return phase is None or cutover.allows(phase, "v3", operation)
 
 
-def propose_cutover(state, target, approval, observation, now):
+def activation_plan_digest(plan):
+    """Canonical pin over the reconciliation evidence and exact hold disposition."""
+    import hashlib
+    import json
+    try:
+        raw = json.dumps(plan, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False).encode("ascii")
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise LeaseError("invalid activation plan") from exc
+    return hashlib.sha256(raw).hexdigest()
+
+
+def activate_shadow(state, plan):
+    """Only open reconciled BLOCKED tasks and transfer their exact V2 holds."""
+    fields(plan, ("evidence_sha256", "holds", "open"))
+    require(type(plan["evidence_sha256"]) is str
+            and re.fullmatch("[0-9a-f]{64}", plan["evidence_sha256"]),
+            "reconciliation evidence digest required")
+    dispositions, opening = plan["holds"], plan["open"]
+    require(type(dispositions) is dict and set(dispositions) == set(state["holds"])
+            and all(type(v) is str and v in ("RETAIN", "TRANSFER")
+                    for v in dispositions.values()), "complete hold dispositions required")
+    require(type(opening) is dict and MANAGER not in opening, "invalid task opening map")
+    require(state["tasks"][MANAGER]["status"] in ("OPEN", "BLOCKED"),
+            "manager unavailable")
+    s = copy.deepcopy(state)
+    transfers = set()
+    for key, entry in opening.items():
+        ident(key)
+        require(key in s["tasks"], "unknown opening task")
+        t = s["tasks"][key]
+        require(t["status"] == "BLOCKED" and t["run"] is None,
+                "only blocked specialists may be opened")
+        fields(entry, ("priority", "dependencies"))
+        hold_id = "V2-" + key
+        require(dispositions.get(hold_id) == "TRANSFER"
+                and s["holds"][hold_id] == {"paths": t["paths"], "resources": t["resources"]},
+                "exact task hold required")
+        deps = entry["dependencies"]
+        unique_list(deps, ident)
+        require(all(d != key and d != MANAGER and d in s["tasks"]
+                    and s["tasks"][d]["status"] == "CLOSED" for d in deps),
+                "unverified dependency")
+        t["priority"] = integer(entry["priority"], "reviewed priority")
+        t["dependencies"] = copy.deepcopy(deps)
+        t["status"] = "OPEN"
+        transfers.add(hold_id)
+        del s["holds"][hold_id]
+    require(transfers == {k for k, v in dispositions.items() if v == "TRANSFER"},
+            "unmatched hold transfer")
+    s["tasks"][MANAGER]["status"] = "OPEN"
+    for key, t in s["tasks"].items():
+        if t["status"] == "OPEN":
+            require(not any(resources_conflict(t, h) for h in s["holds"].values())
+                    and not any(other != key and resources_conflict(t, u)
+                                for other, u in s["tasks"].items()),
+                    "overlapping canonical task reservation")
+    return s
+
+
+def propose_cutover(state, target, approval, observation, now, *, plan=None):
     """Pure metadata transition, callable only by the trusted host boundary."""
     from dataclasses import asdict
     validate(state)
@@ -330,6 +390,18 @@ def propose_cutover(state, target, approval, observation, now):
         r["status"] == "IN_PROGRESS" for r in state["runs"].values()),
         "V3 active-run observation mismatch")
     proposed = copy.deepcopy(state)
+    if target == cutover.V3_ACTIVE:
+        # Legacy disposable tests without any retained scope may exercise the
+        # phase alone. Imported shadow work always requires explicit evidence.
+        if plan is None:
+            require(not state["holds"] and state["tasks"][MANAGER]["status"] == "OPEN",
+                    "activation plan required for imported reservations")
+        else:
+            require(activation_plan_digest(plan) == observation.manifest,
+                    "activation plan pin mismatch")
+            proposed = activate_shadow(state, plan)
+    else:
+        require(plan is None, "activation plan only valid at activation")
     proposed["clock"] = now
     proposed["dispatch"] = asdict(cutover.transition(record, target, approval, observation))
     return commit(state, proposed)
@@ -530,6 +602,11 @@ def manager_pass(state, run_id, fence, now, observed_revision, progress,
         require(type(value) is dict and value.get("status") == "OPEN"
                 and value.get("run") is None and type(value.get("fence")) is int
                 and value["fence"] == 0, "new task must be open and unused")
+        if dispatch_phase(s) is not None:
+            scope(value)
+            require(not any(resources_conflict(value, h) for h in s["holds"].values())
+                    and not any(resources_conflict(value, u) for u in s["tasks"].values()),
+                    "overlapping canonical task reservation")
         s["tasks"][key] = copy.deepcopy(value)
         if s["version"] == 3:
             s["archived_fences"][key] = 0
