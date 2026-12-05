@@ -175,7 +175,8 @@ class Broker:
         return sorted(principal.roles)
 
     def _candidates(self, current, principal, now):
-        if principal.read_only or not model.dispatch_allowed(current, "acquire"):
+        if (principal.read_only or getattr(self._store, "branch", None) == storage.STATE_REF
+                or not model.dispatch_allowed(current, "acquire")):
             return []
         return [k for k in model.dispatch_candidates(current, self._roles(principal), now)
                 if k != model.MANAGER or principal.manager]
@@ -490,7 +491,7 @@ class Broker:
         return result
 
     def transition_cutover(self, target, approval, observation, *, plan=None):
-        """Host-only disposable rehearsal, not a worker request or production grant.
+        """Host-only supervised cutover, never a worker request.
 
         The trusted authorizer verifies actual capability observations and
         operator approval for this exact repository, ref, tip and transition.
@@ -530,6 +531,8 @@ class Broker:
         """Authenticate, validate, transition and persist metadata; never source IO."""
         principal = self._credentials.authenticate(token)
         require(not principal.read_only, "read-only principal cannot mutate")
+        require(getattr(self._store, "branch", None) != storage.STATE_REF,
+                "production worker and effect admission disabled")
         model.ident(request_id)
         require(action in ("acquire", "renew", "finish", "manager_pass", "sweep", "accept_artifact",
                            "prepare_publication", "resolve_publication"),
