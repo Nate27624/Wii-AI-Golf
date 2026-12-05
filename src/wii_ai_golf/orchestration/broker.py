@@ -394,6 +394,32 @@ class Broker:
             executor.send(command)
             return {"attempted": True, "settled": False, "intent": intent}
 
+    def worker_receipt(self, token, request_id, action, payload):
+        """Reconcile an uncertain worker operation without creating a new one.
+
+        A missing receipt is only a negative observation at the pinned head,
+        not proof that a concurrent or in-flight operation cannot commit.
+        """
+        principal = self._credentials.authenticate(token)
+        require(not principal.read_only and not principal.maintenance and principal.roles,
+                "worker principal required")
+        model.ident(request_id)
+        require(type(action) is str and action in _WORKER_MUTATIONS,
+                "unsupported receipt action")
+        require(type(payload) is dict, "invalid receipt payload")
+        prefix, op = operation_for(principal, request_id, action, copy.deepcopy(payload))
+        snap = self._read()
+        require(self._hot and model.dispatch_phase(snap.state) is not None,
+                "managed dispatch required")
+        now = self._now(snap)
+        prior = self._lookup(snap, "request", prefix)
+        if prior is None:
+            return {"found": False, "head": snap.head,
+                    "durable_revision": snap.state["revision"], "effective_at": now}
+        require(prior["operation"] == op, "request ID reused with different payload")
+        return {"found": True, **self._response(snap, principal, request_id,
+                                                action, op, True, now)}
+
     def worker_context(self, token, payload):
         """Read the current principal's own effective lease and durable context.
 
@@ -926,7 +952,8 @@ class OperatorReadEndpoint:
 
 
 _WORKER_BODY_LIMIT = 64 * 1024
-_WORKER_ACTIONS = frozenset(("acquire", "renew", "finish", "manager_pass", "context"))
+_WORKER_MUTATIONS = frozenset(("acquire", "renew", "finish", "manager_pass"))
+_WORKER_ACTIONS = _WORKER_MUTATIONS | {"context", "receipt"}
 
 
 class WorkerEndpoint:
@@ -977,6 +1004,11 @@ class WorkerEndpoint:
         try:
             if action == "context":
                 result = self._broker.worker_context(token, request["payload"])
+            elif action == "receipt":
+                fields(request["payload"], ("action", "payload"))
+                result = self._broker.worker_receipt(token, request["request_id"],
+                                                     request["payload"]["action"],
+                                                     request["payload"]["payload"])
             else:
                 result = self._broker.request(token, request["request_id"], action,
                                               request["payload"], require_managed=True)
