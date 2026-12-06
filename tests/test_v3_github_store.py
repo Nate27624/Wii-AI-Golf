@@ -1036,7 +1036,7 @@ class ProductionTests(unittest.TestCase):
         self.approve = True
         result = request("claim", "acquire", {})
         self.assertTrue(result["lease"]["active"])
-        self.assertEqual(result["lease"]["expires"], 301)
+        self.assertEqual(result["lease"]["expires"], 901)
         self.assertTrue(request("claim", "acquire", {})["replayed"])
         self.assertTrue(host.worker_receipt(token, "claim", "acquire", {}, expected_epoch=1)["found"])
         ctx = host.worker_context(token, {}, expected_epoch=1)
@@ -1046,13 +1046,52 @@ class ProductionTests(unittest.TestCase):
             request("foreign", "renew", lease, other)
         request("renew", "renew", lease)
         snap = self.live.read_hot()
-        self.assertEqual(snap.state["runs"][lease["run_id"]]["expires"], 301)
+        self.assertEqual(snap.state["runs"][lease["run_id"]]["expires"], 901)
         request("pass", "manager_pass", {**lease, "observed_revision": snap.state["revision"],
                                          "progress": progress()})
         self.assertEqual(self.live.read_hot().state["tasks"][model.MANAGER]["status"], "OPEN")
         self.assertEqual(self.live.read_hot().state["holds"], self.seed["holds"])
         self.assertEqual(self.live.read_hot().state["dispatch"]["epoch"], 1)
         self.assertTrue(any(row[3] == "metadata-acquire" for row in self.approvals))
+        # A host-only tombstone takes the exact request prefix, not its
+        # success receipt. Neither a late request nor a conflicting payload
+        # can reuse that prefix; a different request remains eligible.
+        principal = credentials.authenticate(token)
+        _, original = b.operation_for(principal, "abandoned", "acquire", {}, 1)
+        before = self.live.read_hot()
+        self.assertFalse(host.worker_receipt(token, "abandoned", "acquire", {},
+                                             expected_epoch=1)["found"])
+        self.approve = False
+        with self.assertRaises(store.StoreError):
+            self.live.publish_production_request_reconciliation(before, original, 1)
+        self.approve = True
+        with self.assertRaises(store.StoreError):
+            self.live.publish_production_request_reconciliation(before, original, 3)
+        self.api.lose_response = True
+        receipt = self.live.publish_production_request_reconciliation(before, original, 1)
+        self.assertTrue(receipt.replayed)
+        after = self.live.read_hot()
+        expected = before.state
+        expected["revision"] += 1
+        self.assertEqual(after.state, expected)
+        observed = host.worker_receipt(token, "abandoned", "acquire", {}, expected_epoch=1)
+        self.assertFalse(observed["found"])
+        self.assertTrue(observed["terminal"])
+        self.assertEqual(observed["disposition"], "not_committed")
+        self.assertEqual(observed["operation"], original)
+        self.assertEqual(observed["reconciliation"], receipt.operation)
+        patches = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            request("abandoned", "acquire", {})
+        with self.assertRaises(b.AdmissionError):
+            host.worker_receipt(token, "abandoned", "renew", lease, expected_epoch=1)
+        self.assertTrue(self.live.publish_production_request_reconciliation(
+            after, original, 1).replayed)
+        # A genuine committed mutation cannot be replaced by a tombstone.
+        _, committed = b.operation_for(principal, "claim", "acquire", {}, 1)
+        with self.assertRaises(store.StoreError):
+            self.live.publish_production_request_reconciliation(after, committed, 1)
+        self.assertEqual(self.api.patch_count, patches)
 
     def test_active_hold_transfer_host_only_audited_and_replayed(self):
         from wii_ai_golf.orchestration import cutover as c, broker as b

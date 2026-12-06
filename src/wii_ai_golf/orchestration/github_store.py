@@ -429,6 +429,17 @@ _INDEX_KINDS = ("receipt", "request", "run", "event", "artifact", "intent", "art
 _REQUEST_OP = re.compile(r"(op-[0-9a-f]{32}-)[0-9a-f]{64}")
 
 
+def reconciliation_identity(original_operation, epoch):
+    """Domain-separated tombstone shares only the original request prefix."""
+    match = _REQUEST_OP.fullmatch(original_operation)
+    check(match is not None and type(epoch) is int and epoch > 0 and epoch % 2 == 1,
+          "invalid reconciliation identity")
+    digest = archive_digest(canonical(["request-reconcile-v1", original_operation, epoch]))
+    operation = match.group(1) + digest
+    check(operation != original_operation, "reconciliation identity collision")
+    return operation, digest
+
+
 class IncrementalIndex:
     """Append-only content-addressed index, with bounded per-key object IO.
 
@@ -1762,6 +1773,32 @@ class GitHubStore:
               and proposed["clock"] >= expected.state["clock"], "production metadata boundary")
         self._production_approve("metadata-" + action, expected.head, operation, digest, proposed)
         return self._publish_hot(expected, operation, digest, lambda state, cold_exists: proposed)
+
+    def publish_production_request_reconciliation(self, expected, original_operation, epoch):
+        """Host-only, CAS-fenced cancellation of an exact uncommitted request.
+
+        Reserve the *same* request prefix with a distinct tombstone operation.
+        An in-flight original mutation and the tombstone cannot both win the
+        nonforced CAS. No task, lease, clock, hold or goal is modified. The
+        caller must independently verify the durable ingress binding and
+        authorize this exact cancellation; never expose it as a worker action.
+        """
+        self._verify_private()
+        check(isinstance(expected, HotSnapshot)
+              and expected.manifest["pending_intent"] is None,
+              "settled hot snapshot required")
+        phase = model.dispatch_phase(expected.state)
+        check(phase is not None and type(epoch) is int and epoch > 0
+              and epoch % 2 == 1 and phase.epoch == epoch
+              and phase.phase in ("V3_ACTIVE", "V3_DRAINING"),
+              "reconciliation dispatch mismatch")
+        operation, digest = reconciliation_identity(original_operation, epoch)
+        proposed = expected.state
+        proposed["revision"] += 1
+        model.validate(proposed)
+        self._production_approve("request-reconcile", expected.head, operation, digest, proposed)
+        return self._publish_hot(expected, operation, digest,
+                                 lambda state, cold_exists: proposed)
 
     def publish_production_cutover(self, expected, target, approval, observation,
                                    now, *, plan=None):

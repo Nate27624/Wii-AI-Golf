@@ -11,10 +11,12 @@ import re
 from . import cutover
 
 LEASE_SECONDS = 120
-V3_LEASE_SECONDS = 300
+V3_PREVIOUS_LEASE_SECONDS = 300
+V3_LEASE_SECONDS = 900
 MANAGER = "S000-MANAGER"
 MANAGER_RESOURCE = "work-queue-metadata"
 REVIEW_SECONDS = 300
+V3_REVIEW_SECONDS = 900  # Independent periodic oversight; epoch changes remain event-driven.
 ROLES = {"S000", "S001", "S002", "S003", "S004", "S005"}
 STATES = {"OPEN", "IN_PROGRESS", "BLOCKED", "PARKED", "CLOSED"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -196,7 +198,8 @@ def validate(state):
             integer(run[name], name)
         require(run["acquired"] <= run["heartbeat"] <= state["clock"]
                 and run["expires"] - run["heartbeat"] in
-                 ((LEASE_SECONDS, V3_LEASE_SECONDS) if phase is not None else (LEASE_SECONDS,)),
+                 ((LEASE_SECONDS, V3_PREVIOUS_LEASE_SECONDS, V3_LEASE_SECONDS)
+                  if phase is not None else (LEASE_SECONDS,)),
                 "invalid lease times")
         if run["status"] == "IN_PROGRESS":
             require(t["status"] == "IN_PROGRESS" and t["run"] == key
@@ -508,8 +511,11 @@ def eligible(s, key, role):
 
 def manager_due(s):
     o = s["oversight"]
+    phase = dispatch_phase(s)
+    interval = (V3_REVIEW_SECONDS if phase is not None and phase.phase in
+                (cutover.V3_ACTIVE, cutover.V3_DRAINING) else REVIEW_SECONDS)
     return (o["reviewed_epoch"] != o["epoch"] or o["reviewed_at"] is None
-            or s["clock"] - o["reviewed_at"] >= REVIEW_SECONDS)
+            or s["clock"] - o["reviewed_at"] >= interval)
 
 
 def dispatch_candidates(state, roles, now):
