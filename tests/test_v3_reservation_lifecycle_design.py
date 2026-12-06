@@ -1,5 +1,6 @@
 """Offline executable lifecycle specification, NOT a deployed transition."""
 import copy
+import json
 import re
 import sys
 import unittest
@@ -70,7 +71,9 @@ def model_continuation_spec(state, plan, now, *, authorization, effects_settled,
     key = v3.ident(plan["task"])
     v3.require(key != v3.MANAGER and key in state["tasks"], "specialist required")
     row = state["tasks"][key]
-    v3.require(plan["prior_row"] == row and row["status"] in ("CLOSED", "BLOCKED")
+    v3.require(json.dumps(plan["prior_row"], sort_keys=True, allow_nan=False) ==
+               json.dumps(row, sort_keys=True, allow_nan=False)
+               and row["status"] in ("CLOSED", "BLOCKED")
                and row["run"] is None, "exact terminal row required")
     v3.require(not any(key in t["dependencies"] for t in state["tasks"].values()),
                "reverse dependencies require versioned migration")
@@ -171,6 +174,10 @@ class ProposedLifecycleTests(unittest.TestCase):
         changed["prior_row"]["checkpoint"] = checkpoint("other")
         with self.assertRaises(v3.LeaseError):
             model_continuation_spec(state, changed, 3, **ATTEST)
+        alias = copy.deepcopy(plan)
+        alias["prior_row"]["fence"] = True  # bool compares equal to int in Python
+        with self.assertRaises(v3.LeaseError):
+            model_continuation_spec(state, alias, 3, **ATTEST)
 
     def test_dependency_consumers_and_active_runs_block(self):
         state, _ = fixture(dependent=True)
@@ -200,6 +207,24 @@ class ProposedLifecycleTests(unittest.TestCase):
         p["prior_row"] = state["tasks"][v3.MANAGER]
         with self.assertRaises(v3.LeaseError):
             model_continuation_spec(state, p, 3, **ATTEST)
+
+
+    def test_unclosed_prerequisite_and_other_terminal_reservation(self):
+        state, _ = fixture()
+        blocked = copy.deepcopy(state)
+        blocked["tasks"]["prerequisite"] = task("tests/prerequisite.py")
+        blocked["archived_fences"]["prerequisite"] = 0
+        blocked["tasks"]["work"]["dependencies"] = ["prerequisite"]
+        v3.validate(blocked)
+        with self.assertRaisesRegex(v3.LeaseError, "unclosed dependency"):
+            model_continuation_spec(blocked, plan_for(blocked), 3, **ATTEST)
+        conflicting = copy.deepcopy(state)
+        conflicting["tasks"]["other"] = task("SRC/EXAMPLE.py")
+        conflicting["tasks"]["other"]["status"] = "CLOSED"
+        conflicting["archived_fences"]["other"] = 0
+        v3.validate(conflicting)
+        with self.assertRaisesRegex(v3.LeaseError, "scope conflict"):
+            model_continuation_spec(conflicting, plan_for(conflicting), 3, **ATTEST)
 
 
 if __name__ == "__main__":
