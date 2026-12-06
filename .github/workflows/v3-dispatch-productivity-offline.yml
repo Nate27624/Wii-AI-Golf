@@ -1,0 +1,26 @@
+name: V3 dispatch productivity offline regression
+on:
+  pull_request:
+    paths:
+      - 'tests/test_v3_dispatch_productivity.py'
+      - '.github/workflows/v3-dispatch-productivity-offline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dispatch-offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy
+      - name: Focused synthetic six-session tests
+        run: python -m unittest discover -s tests -p test_v3_dispatch_productivity.py -v
+      - name: Full offline suite
+        run: python -m unittest discover -s tests -v
