@@ -199,8 +199,8 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaises(v3.LeaseError):
             v3.finish(s, v3.MANAGER, "mgr", m, 2, "CLOSED", progress())
         s = v3.manager_pass(s, "mgr", m, 2, s["revision"], progress())
-        self.assertNotIn(v3.MANAGER, v3.candidates(s, "S000", 301))
-        self.assertEqual(v3.candidates(s, "S000", 302)[0], v3.MANAGER)
+        self.assertNotIn(v3.MANAGER, v3.candidates(s, "S000", 901))
+        self.assertEqual(v3.candidates(s, "S000", 902)[0], v3.MANAGER)
 
     def test_manager_mutations_atomic_and_fenced(self):
         s, f = v3.acquire(self.s, "a", "worker", "S000", 1)
@@ -416,10 +416,10 @@ class HoldTransferTests(unittest.TestCase):
                                 cold_run_exists=lambda _: False)
         plan = {**self.plan, "revision": claimed["revision"]}
         with self.assertRaises(v3.LeaseError):
-            v3.propose_hold_transfer(claimed, plan, 309)
-        transferred = v3.propose_hold_transfer(claimed, plan, 310)
+            v3.propose_hold_transfer(claimed, plan, 909)
+        transferred = v3.propose_hold_transfer(claimed, plan, 910)
         self.assertEqual(transferred["runs"]["old"]["outcome"], "EXPIRED")
-        self.assertEqual(transferred["runs"]["old"]["expires"], 310)
+        self.assertEqual(transferred["runs"]["old"]["expires"], 910)
         self.assertEqual(transferred["tasks"]["other"]["status"], "OPEN")
         self.assertEqual(transferred["tasks"]["held"]["status"], "OPEN")
 
