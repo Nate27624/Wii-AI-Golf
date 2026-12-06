@@ -61,3 +61,31 @@ Prioritize profiling the remaining 51 remote calls and 5.29 s outside the remote
 Offline acceptance additions: fake-clock six-acquire burst with a renewal arriving between acquisitions; verify urgent priority, bounded normal admission, no duplicate effects, exact run/fence expiry and checkpoint; inject cancelled pending runner, lost push response and failed delivery while another receipt publishes. Assert one mutation per request, fresh authoritative reads, exact-parent CAS, restart recovery and unchanged receipt identity. Count calls by stage and compare identical synthetic workload with/without candidate optimization. Reject any speed gain that loses authority checks or changes results. These tests are proposed, not executed in this documentation-only study.
 
 Remaining gaps: repeated live mixed-load p95, exact-stage attribution, restart acceptance, and exact-head PR CI. No private request bodies, credentials or live game actions are included.
+
+
+## Follow-up: longer lease policy and observed continuation latency
+
+The active entry procedure at the later private LocalOps main `e7282878bea9c05bd7db1ee51163dd5c87ffa6a2` specifies 900-second managed acquisitions/renewals and a conservative 180-second renewal buffer. Historical leases retain their recorded deadlines. The 120-second initial request admission freshness limit remains separate; the longer inactivity deadline is not a transport speedup. Do not renew on every continuation when adequate safe work time remains.
+
+The following additional real operations have authenticated successful broker receipts, matching committed task/run/fence state and GitHub issue creation/closure timestamps. Private evidence locators (operator-accessible issue numbers only) are 216, 220, 226, 231, 238 and 244. No request body, session identifier or private payload is reproduced.
+
+| Operation | Creation to authoritative operation clock (s) | Operation clock to issue closure (s) | Creation to closure (s) |
+| --- | ---: | ---: | ---: |
+| Acquisition, 300 s lease | 53 | 12 | 65 |
+| Renewal, unchanged fence | 34 | 10 | 44 |
+| Renewal with progress | 20 | 12 | 32 |
+| Renewal with progress | 18 | 12 | 30 |
+| Idle context after expiry | — | — | 22 |
+| Reacquisition, 900 s lease | 29 | 11 | 40 |
+
+The three renewal closure latencies average 35.3 s (range 30–44 s); two acquisitions averaged 52.5 s (range 40–65 s). These small, non-random samples are not p95 estimates or a controlled pre/post comparison. The authoritative operation clock is a broker timestamp used for the state transition, not a measured network commit-completion timestamp. Thus the second column includes startup, waiting and processing up to that clock, while the third may include remaining commit/journal work as well as delivery. Closure follows receipt publication; it is not an exact receipt-arrival timestamp. Idle context is read-only and has no corresponding mutation clock. The final acquisition automatically selected a different task under the same recovered session; it did not resurrect the expired fence.
+
+Observed 900-second acquisition had 889 s remaining at closure. A conservative 180-second buffer is six times the proposed 30 s renewal target, but cannot guarantee success during outages or uncertain recovery. Compared with a 300-second lease, the longer deadline provides 600 s more potential work time, while the initial admission window still constrains new requests.
+
+### Measurement blind spot and next bounded improvement
+
+Inspection of the pinned cloud host source shows the per-prepare timer and remote-counter snapshot start **after** the live privacy check, full open-issue enumeration, candidate parsing and scheduler selection. These operations repeat before each canonical mutation. Preparation timing therefore omits rescan cost, as well as runner startup and waiting for a full delivery pool. The 420-second drain deadline and three-publisher cap are separate from both the 120-second admission age and lease duration. The current scheduler prioritizes renew/finish/manager-pass with bounded fairness; do not replace it with unbounded FIFO or stale cached issue lists.
+
+Proposed instrumentation-only first change: use monotonic timers and existing remote counter deltas around each outer-loop phase (delivery backpressure, privacy check, fresh paginated listing/parse/select, prepare, durable receipt publication). For each drain report only aggregate counts, seconds, result categories and quantiles for sufficiently repeated samples. Record excluded loop time explicitly; avoid double-counting overlapped publishers. Then determine whether rescan requests or the local Git process path dominate before proposing an implementation change. If listing proves dominant, test a bounded delta-discovery approach against the current complete fresh-list algorithm using synthetic transport, including page shifts due to concurrent closure, new urgent renewals, newly arriving issues, duplicate/cancelled events, hidden repository, changed issue body and exhausted reconciliation. Retain a complete fresh fallback scan, exact issue identity and durable journal binding. No optimization may delay an urgent renewal beyond the documented safety margin, skip a required authorization read or substitute local wall time for the trusted broker clock.
+
+Acceptance proposal: repeat six-acquisition bursts and mixed renewal/finish/context runs at identical pinned deployment revisions; record cold startup, per-loop excluded time, prepare, delivery and issue-to-closure distributions separately. Demonstrate that a candidate reduces measured serial service demand while preserving identical state/receipt results in negative and crash-window controls. No runtime implementation, new synthetic execution or production latency experiment was performed as part of this document update.
