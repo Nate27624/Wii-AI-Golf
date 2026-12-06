@@ -429,6 +429,17 @@ _INDEX_KINDS = ("receipt", "request", "run", "event", "artifact", "intent", "art
 _REQUEST_OP = re.compile(r"(op-[0-9a-f]{32}-)[0-9a-f]{64}")
 
 
+def reconciliation_identity(original_operation, epoch):
+    """Domain-separated tombstone shares only the original request prefix."""
+    match = _REQUEST_OP.fullmatch(original_operation)
+    check(match is not None and type(epoch) is int and epoch > 0 and epoch % 2 == 1,
+          "invalid reconciliation identity")
+    digest = archive_digest(canonical(["request-reconcile-v1", original_operation, epoch]))
+    operation = match.group(1) + digest
+    check(operation != original_operation, "reconciliation identity collision")
+    return operation, digest
+
+
 class IncrementalIndex:
     """Append-only content-addressed index, with bounded per-key object IO.
 
@@ -648,7 +659,7 @@ def indexed_hot_projection(snapshot, index, *, import_journal=False):
 
 
 def indexed_hot_transition(manifest, index, operation, digest, transition, *,
-                           artifact=None, publication=None):
+                           artifact=None, publication=None, hold_transfer=None):
     """Pure host-only proposal; callback must implement an authorized action.
 
     The trusted caller supplies a previously verified manifest and commits
@@ -682,7 +693,14 @@ def indexed_hot_transition(manifest, index, operation, digest, transition, *,
     proposed = transition(copy.deepcopy(state),
                           lambda key: index.get(root, "run", key) is not None)
     model.validate(proposed)
-    if proposed.get("dispatch") != state.get("dispatch"):
+    if hold_transfer is not None:
+        check(manifest["format"] == HOT_HISTORY_FORMAT and pending is None
+              and artifact is None and publication is None
+              and operation == "hold-transfer-" + digest,
+              "dedicated settled transfer required")
+        expected = model.propose_hold_transfer(state, hold_transfer, proposed["clock"])
+        check(proposed == expected, "unapproved hold transfer delta")
+    elif proposed.get("dispatch") != state.get("dispatch"):
         check(manifest["format"] == HOT_HISTORY_FORMAT and pending is None
               and artifact is None and publication is None
               and re.fullmatch(r"cutover-[0-9a-f]{64}", operation)
@@ -721,6 +739,13 @@ def indexed_hot_transition(manifest, index, operation, digest, transition, *,
     if manifest["format"] == HOT_HISTORY_FORMAT:
         root, pending, journal_events = hot_journal_transition(
             manifest, index, operation, proposed, artifact, publication)
+    if hold_transfer is not None:
+        journal_events.append((model.MANAGER, "holds_transferred", {
+            "removed": {"V2-" + hold_transfer["task"]: hold_transfer["expected_hold"]},
+            "evidence_sha256": hold_transfer["evidence_sha256"],
+            "plan_sha256": digest,
+            "task": hold_transfer["task"],
+        }))
     hot, cold = model.compact_hot(proposed)
     for key, row in sorted(cold.items()):
         check(index.get(root, "run", key) is None, "archived run already exists")
@@ -1749,6 +1774,32 @@ class GitHubStore:
         self._production_approve("metadata-" + action, expected.head, operation, digest, proposed)
         return self._publish_hot(expected, operation, digest, lambda state, cold_exists: proposed)
 
+    def publish_production_request_reconciliation(self, expected, original_operation, epoch):
+        """Host-only, CAS-fenced cancellation of an exact uncommitted request.
+
+        Reserve the *same* request prefix with a distinct tombstone operation.
+        An in-flight original mutation and the tombstone cannot both win the
+        nonforced CAS. No task, lease, clock, hold or goal is modified. The
+        caller must independently verify the durable ingress binding and
+        authorize this exact cancellation; never expose it as a worker action.
+        """
+        self._verify_private()
+        check(isinstance(expected, HotSnapshot)
+              and expected.manifest["pending_intent"] is None,
+              "settled hot snapshot required")
+        phase = model.dispatch_phase(expected.state)
+        check(phase is not None and type(epoch) is int and epoch > 0
+              and epoch % 2 == 1 and phase.epoch == epoch
+              and phase.phase in ("V3_ACTIVE", "V3_DRAINING"),
+              "reconciliation dispatch mismatch")
+        operation, digest = reconciliation_identity(original_operation, epoch)
+        proposed = expected.state
+        proposed["revision"] += 1
+        model.validate(proposed)
+        self._production_approve("request-reconcile", expected.head, operation, digest, proposed)
+        return self._publish_hot(expected, operation, digest,
+                                 lambda state, cold_exists: proposed)
+
     def publish_production_cutover(self, expected, target, approval, observation,
                                    now, *, plan=None):
         """Only the host broker may call after independent cutover authorization.
@@ -1774,8 +1825,30 @@ class GitHubStore:
         return self._publish_hot(expected, "cutover-" + digest, digest,
                                  lambda state, cold_exists: proposed)
 
+    def hold_transfer_identity(self, head, plan):
+        """Bind the immutable maintenance request to this repository/ref/tip."""
+        sha(head)
+        digest = archive_digest(canonical([self.prefix, self.branch, head, plan]))
+        return "hold-transfer-" + digest, digest
+
+    def publish_production_hold_transfer(self, expected, plan, now):
+        """Host-only maintenance CAS; ordinary worker metadata cannot use it."""
+        self._verify_private()
+        check(isinstance(expected, HotSnapshot)
+              and expected.manifest["pending_intent"] is None,
+              "settled hot snapshot required")
+        plan = copy.deepcopy(plan)
+        proposed = model.propose_hold_transfer(expected.state, plan, now)
+        check(proposed["oversight"]["goal_sha"] == self._production.goal_sha,
+              "production goal mismatch")
+        operation, digest = self.hold_transfer_identity(expected.head, plan)
+        self._production_approve("hold-transfer", expected.head, operation, digest, proposed)
+        return self._publish_hot(expected, operation, digest,
+                                 lambda state, cold_exists: proposed,
+                                 hold_transfer=plan)
+
     def _publish_hot(self, expected, operation, digest, transition, *,
-                     artifact=None, publication=None):
+                     artifact=None, publication=None, hold_transfer=None):
         self._hot_access()
         check(isinstance(expected, HotSnapshot), "hot snapshot required")
         model.ident(operation)
@@ -1794,7 +1867,7 @@ class GitHubStore:
             raise Conflict("stale hot snapshot; reread and recompute")
         manifest, _, replayed = indexed_hot_transition(
             current.manifest, index, operation, digest, transition,
-            artifact=artifact, publication=publication)
+            artifact=artifact, publication=publication, hold_transfer=hold_transfer)
         check(not replayed, "unexpected hot replay")
         candidate = self._hot_candidate(current.head, manifest, index, operation)
         return self._advance_hot(current.head, candidate, operation, digest)

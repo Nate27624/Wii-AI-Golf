@@ -1036,6 +1036,7 @@ class ProductionTests(unittest.TestCase):
         self.approve = True
         result = request("claim", "acquire", {})
         self.assertTrue(result["lease"]["active"])
+        self.assertEqual(result["lease"]["expires"], 901)
         self.assertTrue(request("claim", "acquire", {})["replayed"])
         self.assertTrue(host.worker_receipt(token, "claim", "acquire", {}, expected_epoch=1)["found"])
         ctx = host.worker_context(token, {}, expected_epoch=1)
@@ -1045,12 +1046,130 @@ class ProductionTests(unittest.TestCase):
             request("foreign", "renew", lease, other)
         request("renew", "renew", lease)
         snap = self.live.read_hot()
+        self.assertEqual(snap.state["runs"][lease["run_id"]]["expires"], 901)
         request("pass", "manager_pass", {**lease, "observed_revision": snap.state["revision"],
                                          "progress": progress()})
         self.assertEqual(self.live.read_hot().state["tasks"][model.MANAGER]["status"], "OPEN")
         self.assertEqual(self.live.read_hot().state["holds"], self.seed["holds"])
         self.assertEqual(self.live.read_hot().state["dispatch"]["epoch"], 1)
         self.assertTrue(any(row[3] == "metadata-acquire" for row in self.approvals))
+        # A host-only tombstone takes the exact request prefix, not its
+        # success receipt. Neither a late request nor a conflicting payload
+        # can reuse that prefix; a different request remains eligible.
+        principal = credentials.authenticate(token)
+        _, original = b.operation_for(principal, "abandoned", "acquire", {}, 1)
+        before = self.live.read_hot()
+        self.assertFalse(host.worker_receipt(token, "abandoned", "acquire", {},
+                                             expected_epoch=1)["found"])
+        self.approve = False
+        with self.assertRaises(store.StoreError):
+            self.live.publish_production_request_reconciliation(before, original, 1)
+        self.approve = True
+        with self.assertRaises(store.StoreError):
+            self.live.publish_production_request_reconciliation(before, original, 3)
+        self.api.lose_response = True
+        receipt = self.live.publish_production_request_reconciliation(before, original, 1)
+        self.assertTrue(receipt.replayed)
+        after = self.live.read_hot()
+        expected = before.state
+        expected["revision"] += 1
+        self.assertEqual(after.state, expected)
+        observed = host.worker_receipt(token, "abandoned", "acquire", {}, expected_epoch=1)
+        self.assertFalse(observed["found"])
+        self.assertTrue(observed["terminal"])
+        self.assertEqual(observed["disposition"], "not_committed")
+        self.assertEqual(observed["operation"], original)
+        self.assertEqual(observed["reconciliation"], receipt.operation)
+        patches = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            request("abandoned", "acquire", {})
+        with self.assertRaises(b.AdmissionError):
+            host.worker_receipt(token, "abandoned", "renew", lease, expected_epoch=1)
+        self.assertTrue(self.live.publish_production_request_reconciliation(
+            after, original, 1).replayed)
+        # A genuine committed mutation cannot be replaced by a tombstone.
+        _, committed = b.operation_for(principal, "claim", "acquire", {}, 1)
+        with self.assertRaises(store.StoreError):
+            self.live.publish_production_request_reconciliation(after, committed, 1)
+        self.assertEqual(self.api.patch_count, patches)
+
+    def test_active_hold_transfer_host_only_audited_and_replayed(self):
+        from wii_ai_golf.orchestration import cutover as c, broker as b
+        self.initialize()
+        token = "m" * 40
+        credentials = b.Credentials([(b.token_digest(token),
+                          b.Principal("manager", frozenset({"S000"}), manager=True))])
+        now = 1
+        def instance(authorizer=None):
+            return b.Broker(self.reopen(), credentials, hot=True, clock=lambda: now,
+                            cutover_authorizer=lambda *args: True,
+                            production_metadata=True, reviewer=lambda *args: True,
+                            hold_transfer_authorizer=authorizer)
+        def advance(target, plan=None):
+            snap = self.live.read_hot()
+            phase = model.dispatch_phase(snap.state)
+            manifest = model.activation_plan_digest(plan) if plan else "e"*64
+            return instance().transition_cutover(target,
+                c.Approval(phase.phase, target, phase.epoch, snap.head,
+                           self.binding.goal_sha, manifest),
+                c.Observation(snap.head, self.binding.goal_sha, manifest,
+                              0, 0, 0, 0, True, True, True, True), plan=plan)
+        advance(c.V2_DRAINING)
+        advance(c.BOTH_FROZEN)
+        advance(c.V3_ACTIVE, {"evidence_sha256": "e"*64,
+                              "holds": {"V2-a": "RETAIN", "V2-b": "RETAIN"}, "open": {}})
+        snap = self.live.read_hot()
+        plan = {"revision": snap.state["revision"], "epoch": 1, "goal": self.binding.goal_sha,
+                "evidence_sha256": "d"*64, "task": "a",
+                "expected_hold": copy.deepcopy(snap.state["holds"]["V2-a"]),
+                "role": "S002", "priority": 1, "objective": "repair",
+                "acceptance": "reviewed tests", "checkpoint": progress(), "dependencies": []}
+        count = self.api.patch_count
+        with self.assertRaises(b.AdmissionError):
+            instance().transfer_hold(snap.head, plan)
+        with self.assertRaises(b.AdmissionError):
+            instance(lambda *args: False).transfer_hold(snap.head, plan)
+        host = instance(lambda *args: True)
+        with self.assertRaises(b.AdmissionError):
+            host.request(token, "transfer", "transfer_hold", plan,
+                         require_managed=True, expected_epoch=1)
+        for modified in ({**plan, "revision": plan["revision"] + 1},
+                         {**plan, "expected_hold": {"paths": ["src"], "resources": []}},
+                         {**plan, "dependencies": ["b"]}):
+            with self.assertRaises(model.LeaseError):
+                host.transfer_hold(snap.head, modified)
+        # The ordinary production metadata path still forbids hold deltas.
+        proposed = model.propose_hold_transfer(snap.state, plan, now)
+        with self.assertRaises(store.StoreError):
+            self.live.publish_production_metadata(snap, "op-" + "a"*32 + "-" + "b"*64,
+                                                 "b"*64, "manager_pass", 1, proposed)
+        self.approve = False
+        with self.assertRaises(store.StoreError):
+            host.transfer_hold(snap.head, plan)
+        self.approve = True
+        self.assertEqual(self.api.patch_count, count)
+        self.api.lose_response = True
+        receipt = host.transfer_hold(snap.head, plan)
+        self.assertTrue(receipt.replayed)
+        new = self.reopen().read_hot()
+        self.assertEqual(new.state["holds"], {"V2-b": snap.state["holds"]["V2-b"]})
+        self.assertEqual(new.state["tasks"]["a"]["role"], "S002")
+        self.assertEqual(new.state["tasks"]["a"]["status"], "OPEN")
+        self.assertEqual(new.state["tasks"]["a"]["fence"], snap.state["tasks"]["a"]["fence"])
+        self.assertEqual(new.state["dispatch"], snap.state["dispatch"])
+        self.assertEqual(self.api.patch_count, count + 1)
+        replay = instance(lambda *args: True).transfer_hold(snap.head, plan)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.revision, receipt.revision)
+        self.assertEqual(self.api.patch_count, count + 1)
+        with self.assertRaises(b.AdmissionError):
+            host.transfer_hold(snap.head, {**plan, "objective": "different"})
+        events = self.reopen().hot_task_history(new, model.MANAGER, limit=10)["events"]
+        audits = [e for e in events if e["kind"] == "holds_transferred"]
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["data"]["evidence_sha256"], "d"*64)
+        self.assertEqual(audits[0]["data"]["plan_sha256"], receipt.digest)
+        self.assertEqual(audits[0]["data"]["removed"], {"V2-a": plan["expected_hold"]})
 
     def test_foreign_existing_ref_is_not_replaced(self):
         self.api.created = True

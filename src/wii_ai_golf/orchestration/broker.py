@@ -134,7 +134,8 @@ class Broker:
     """
     def __init__(self, store, credentials, *, clock=None, reviewer=None, inspector=None,
                  publication_observer=None, hot=False, history_cursor_key=None,
-                 cutover_authorizer=None, production_metadata=False):
+                 cutover_authorizer=None, production_metadata=False,
+                 hold_transfer_authorizer=None):
         require(type(hot) is bool, "invalid store mode")
         require(history_cursor_key is None or (type(history_cursor_key) is bytes
                 and 32 <= len(history_cursor_key) <= 128), "invalid cursor key")
@@ -154,6 +155,9 @@ class Broker:
         require(cutover_authorizer is None or callable(cutover_authorizer),
                 "invalid cutover authorizer")
         self._cutover_authorizer = cutover_authorizer
+        require(hold_transfer_authorizer is None or callable(hold_transfer_authorizer),
+                "invalid hold transfer authorizer")
+        self._hold_transfer_authorizer = hold_transfer_authorizer
         self._lock = threading.RLock()
 
     def _read(self):
@@ -447,6 +451,16 @@ class Broker:
         if prior is None:
             return {"found": False, "head": snap.head,
                     "durable_revision": snap.state["revision"], "effective_at": now}
+        if self._production and valid_worker_epoch(expected_epoch):
+            tombstone, digest = storage.reconciliation_identity(op, expected_epoch)
+            if prior["operation"] == tombstone:
+                row = self._lookup(snap, "receipt", tombstone)
+                require(row is not None and row["digest"] == digest,
+                        "reconciliation receipt unavailable")
+                return {"found": False, "terminal": True,
+                        "disposition": "not_committed", "operation": op,
+                        "reconciliation": tombstone, "revision": row["revision"],
+                        "head": snap.head, "effective_at": now}
         require(prior["operation"] == op, "request ID reused with different payload")
         return {"found": True, **self._response(snap, principal, request_id,
                                                 action, op, True, now)}
@@ -544,6 +558,34 @@ class Broker:
                     snap, target, approval, observation, proposed["clock"], plan=plan)
             return self._store.publish_hot(snap, "cutover-" + fingerprint, fingerprint,
                                            lambda state, cold_exists: proposed)
+
+    def transfer_hold(self, expected_head, plan):
+        """Host-only maintenance, never reachable through WorkerEndpoint.
+
+        The separately configured authorizer must independently verify the
+        exact request, operator approval, paused admission and settled external
+        effects. A matching durable receipt is read-only replay, not authority
+        for another transfer. No default production authorizer is installed.
+        """
+        require(self._production and self._hot and self._hold_transfer_authorizer is not None,
+                "host hold transfer authorization unavailable")
+        plan = copy.deepcopy(plan)
+        with self._lock:
+            snap = self._read()
+            operation, digest = self._store.hold_transfer_identity(expected_head, plan)
+            prior = self._store._hot_receipt(snap, operation, digest, True)
+            if prior is not None:
+                return prior
+            require(expected_head == snap.head and self._pending(snap) is None,
+                    "stale transfer snapshot or unresolved publication")
+            now = self._now(snap)
+            require(self._hold_transfer_authorizer(
+                expected_head, copy.deepcopy(plan), copy.deepcopy(snap), now,
+                self._store.prefix, self._store.branch) is True,
+                "operator hold transfer authorization denied")
+            # Re-read trusted time after external review; the store checks the
+            # exact head and proposed digest independently at publication.
+            return self._store.publish_production_hold_transfer(snap, plan, self._now(snap))
 
     def request(self, token, request_id, action, payload, *, require_managed=False,
                 expected_epoch=None):

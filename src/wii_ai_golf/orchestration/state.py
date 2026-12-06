@@ -11,9 +11,12 @@ import re
 from . import cutover
 
 LEASE_SECONDS = 120
+V3_PREVIOUS_LEASE_SECONDS = 300
+V3_LEASE_SECONDS = 900
 MANAGER = "S000-MANAGER"
 MANAGER_RESOURCE = "work-queue-metadata"
 REVIEW_SECONDS = 300
+V3_REVIEW_SECONDS = 900  # Independent periodic oversight; epoch changes remain event-driven.
 ROLES = {"S000", "S001", "S002", "S003", "S004", "S005"}
 STATES = {"OPEN", "IN_PROGRESS", "BLOCKED", "PARKED", "CLOSED"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -194,7 +197,9 @@ def validate(state):
         for name in ("acquired", "heartbeat", "expires"):
             integer(run[name], name)
         require(run["acquired"] <= run["heartbeat"] <= state["clock"]
-                and run["expires"] == run["heartbeat"] + LEASE_SECONDS,
+                and run["expires"] - run["heartbeat"] in
+                 ((LEASE_SECONDS, V3_PREVIOUS_LEASE_SECONDS, V3_LEASE_SECONDS)
+                  if phase is not None else (LEASE_SECONDS,)),
                 "invalid lease times")
         if run["status"] == "IN_PROGRESS":
             require(t["status"] == "IN_PROGRESS" and t["run"] == key
@@ -407,6 +412,55 @@ def propose_cutover(state, target, approval, observation, now, *, plan=None):
     return commit(state, proposed)
 
 
+def propose_hold_transfer(state, plan, now):
+    """Pure host-maintenance proposal; not a worker or manager permission.
+
+    The host must independently authorize this exact plan and attest that
+    external effects are settled and admission is paused. No partial release.
+    """
+    validate(state)
+    fields(plan, ("revision", "epoch", "goal", "evidence_sha256", "task",
+                  "expected_hold", "role", "priority", "objective",
+                  "acceptance", "checkpoint", "dependencies"))
+    phase = dispatch_phase(state)
+    require(state["version"] == 3 and phase is not None
+            and phase.phase == cutover.V3_ACTIVE, "active V3 required")
+    require(type(plan["revision"]) is int and plan["revision"] == state["revision"]
+            and type(plan["epoch"]) is int and plan["epoch"] == phase.epoch
+            and plan["goal"] == state["oversight"]["goal_sha"], "stale transfer plan")
+    require(type(plan["evidence_sha256"]) is str
+            and re.fullmatch(r"[0-9a-f]{64}", plan["evidence_sha256"]),
+            "reviewed reconciliation evidence required")
+    s = prepare(state, now)
+    require(not any(r["status"] == "IN_PROGRESS" for r in s["runs"].values()),
+            "live runs must drain before transfer")
+    key = ident(plan["task"])
+    require(key != MANAGER and key in s["tasks"], "invalid transfer task")
+    row = s["tasks"][key]
+    hold_key = "V2-" + key
+    exact_scope = {"paths": row["paths"], "resources": row["resources"]}
+    require(row["status"] == "BLOCKED" and row["run"] is None
+            and hold_key in s["holds"]
+            and plan["expected_hold"] == s["holds"][hold_key] == exact_scope,
+            "exact blocked task hold required")
+    require(not any(resources_conflict(exact_scope, other)
+                    for name, other in s["holds"].items() if name != hold_key)
+            and not any(resources_conflict(exact_scope, other)
+                        for name, other in s["tasks"].items() if name != key),
+            "overlapping reservation")
+    unique_list(plan["dependencies"], ident)
+    require(all(d != key and d != MANAGER and d in s["tasks"]
+                and s["tasks"][d]["status"] == "CLOSED"
+                for d in plan["dependencies"]), "unclosed dependency")
+    for field in ("role", "priority", "objective", "acceptance", "checkpoint",
+                  "dependencies"):
+        row[field] = copy.deepcopy(plan[field])
+    row["status"] = "OPEN"
+    del s["holds"][hold_key]
+    s["oversight"]["epoch"] += 1
+    return commit(state, s)
+
+
 def initial(tasks, holds=None, now=0, *, goal_sha):
     """Bootstrap requires an explicit permanent manager and operator goal pin."""
     state = {"version": 2, "revision": 0, "clock": now,
@@ -442,7 +496,7 @@ def commit(before, after):
 
 
 def sweep(state, now):
-    """Reconcile expired runs, including at the exact 120s boundary."""
+    """Reconcile expired runs at each recorded expiration boundary."""
     return commit(state, prepare(state, now))
 
 
@@ -457,8 +511,11 @@ def eligible(s, key, role):
 
 def manager_due(s):
     o = s["oversight"]
+    phase = dispatch_phase(s)
+    interval = (V3_REVIEW_SECONDS if phase is not None and phase.phase in
+                (cutover.V3_ACTIVE, cutover.V3_DRAINING) else REVIEW_SECONDS)
     return (o["reviewed_epoch"] != o["epoch"] or o["reviewed_at"] is None
-            or s["clock"] - o["reviewed_at"] >= REVIEW_SECONDS)
+            or s["clock"] - o["reviewed_at"] >= interval)
 
 
 def dispatch_candidates(state, roles, now):
@@ -474,6 +531,13 @@ def dispatch_candidates(state, roles, now):
 def candidates(state, role, now):
     require(isinstance(role, str) and role in ROLES, "role")
     return dispatch_candidates(state, [role], now)
+
+
+def lease_duration(state):
+    """Managed V3 leases are longer; legacy unmanaged models retain 120s."""
+    phase = dispatch_phase(state)
+    return (V3_LEASE_SECONDS if phase is not None and phase.phase in
+            (cutover.V3_ACTIVE, cutover.V3_DRAINING) else LEASE_SECONDS)
 
 
 def acquire(state, task, run_id, role, now, *, cold_run_exists=None):
@@ -502,7 +566,7 @@ def acquire(state, task, run_id, role, now, *, cold_run_exists=None):
     t["run"] = run_id
     t["status"] = "IN_PROGRESS"
     s["runs"][run_id] = {"task": task, "fence": t["fence"], "acquired": now,
-                         "heartbeat": now, "expires": now + LEASE_SECONDS,
+                         "heartbeat": now, "expires": now + lease_duration(s),
                          "status": "IN_PROGRESS", "outcome": None, "receipt": None}
     return commit(state, s), t["fence"]
 
@@ -527,7 +591,7 @@ def renew(state, task, run_id, fence, now, progress=None):
         checkpoint(progress)
         t["checkpoint"] = copy.deepcopy(progress)
     run["heartbeat"] = now
-    run["expires"] = now + LEASE_SECONDS
+    run["expires"] = now + lease_duration(s)
     return commit(state, s)
 
 
