@@ -1036,7 +1036,7 @@ class ProductionTests(unittest.TestCase):
         self.approve = True
         result = request("claim", "acquire", {})
         self.assertTrue(result["lease"]["active"])
-        self.assertEqual(result["lease"]["expires"], 301)
+        self.assertEqual(result["lease"]["expires"], 901)
         self.assertTrue(request("claim", "acquire", {})["replayed"])
         self.assertTrue(host.worker_receipt(token, "claim", "acquire", {}, expected_epoch=1)["found"])
         ctx = host.worker_context(token, {}, expected_epoch=1)
@@ -1046,7 +1046,7 @@ class ProductionTests(unittest.TestCase):
             request("foreign", "renew", lease, other)
         request("renew", "renew", lease)
         snap = self.live.read_hot()
-        self.assertEqual(snap.state["runs"][lease["run_id"]]["expires"], 301)
+        self.assertEqual(snap.state["runs"][lease["run_id"]]["expires"], 901)
         request("pass", "manager_pass", {**lease, "observed_revision": snap.state["revision"],
                                          "progress": progress()})
         self.assertEqual(self.live.read_hot().state["tasks"][model.MANAGER]["status"], "OPEN")
