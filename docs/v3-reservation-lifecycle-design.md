@@ -24,6 +24,14 @@ Reverse dependencies matter even if a dependent is already CLOSED: a completion 
 
 This does not approve opening any historical reservation. Transfer to another task key or changing file scope requires a separate reviewed design with an atomic reservation lineage and dependency generation model, no release gap, no fence reset, exact effect reconciliation and auditable provenance. The existing one-hold transfer remains separate.
 
+## Interaction with backlog replenishment
+
+Continuation solves reservation reuse, not the manager eligibility trigger. The deployed manager_due observes the oversight epoch and review interval. Consuming the last OPEN task through acquisition does not itself change the oversight epoch. A reviewed queue can therefore have zero eligible specialists and idle sessions until a finish, expiry or periodic review. Simply making manager_due true whenever the queue is small creates a manager reacquisition loop after a review that finds no legitimate new work.
+
+A separate low-watermark design should distinguish eligible ready work from active leases, blocked dependencies, held scopes and terminal rows. Use the configured cohort target and a bounded ready reserve only as planning inputs, not unconditional task quotas. A candidate trigger is an eligible-ready count crossing below a reviewed threshold, or a changed meaningful eligibility fingerprint since the last no-progress review. Record the reviewed fingerprint and explicit blocker disposition atomically with manager release. Repeated idle/acquire attempts and clock-only or receipt-only revision changes must not reset suppression; otherwise unchanged scarcity becomes an endless manager loop. A genuinely changed eligibility set, operator-approved goal/scope revision, settled-effect evidence, or normal periodic review may permit reconsideration. The existing changed-oversight trigger remains independent; any proposed extra trigger must retain the singleton manager fence, specialist progress without a manager, exact-revision CAS and fail-closed admission.
+
+The precise state representation, threshold policy, authenticated evidence inputs and race/replay behavior require a separate offline model proposal and executable regressions. No manager eligibility change is implemented in this reservation lifecycle proposal.
+
 ## Executable specification and limits
 
 The test file tests current manager_pass denial and existing hold-transfer denial on actual managed V3 state. Its explicitly test-only candidate transition uses actual validation, commit, archive projection and lease operations to check a conservative continuation contract: immutable scope, preserved history and holds, increasing fence, old run rejection, changed snapshot/plan rejection, unknown effects/authority denial, reverse dependency and live run denial, hold conflicts and nonterminal/manager rejection.
