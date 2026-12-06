@@ -451,6 +451,16 @@ class Broker:
         if prior is None:
             return {"found": False, "head": snap.head,
                     "durable_revision": snap.state["revision"], "effective_at": now}
+        if self._production and valid_worker_epoch(expected_epoch):
+            tombstone, digest = storage.reconciliation_identity(op, expected_epoch)
+            if prior["operation"] == tombstone:
+                row = self._lookup(snap, "receipt", tombstone)
+                require(row is not None and row["digest"] == digest,
+                        "reconciliation receipt unavailable")
+                return {"found": False, "terminal": True,
+                        "disposition": "not_committed", "operation": op,
+                        "reconciliation": tombstone, "revision": row["revision"],
+                        "head": snap.head, "effective_at": now}
         require(prior["operation"] == op, "request ID reused with different payload")
         return {"found": True, **self._response(snap, principal, request_id,
                                                 action, op, True, now)}
