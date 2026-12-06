@@ -199,8 +199,8 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaises(v3.LeaseError):
             v3.finish(s, v3.MANAGER, "mgr", m, 2, "CLOSED", progress())
         s = v3.manager_pass(s, "mgr", m, 2, s["revision"], progress())
-        self.assertNotIn(v3.MANAGER, v3.candidates(s, "S000", 901))
-        self.assertEqual(v3.candidates(s, "S000", 902)[0], v3.MANAGER)
+        self.assertNotIn(v3.MANAGER, v3.candidates(s, "S000", 301))
+        self.assertEqual(v3.candidates(s, "S000", 302)[0], v3.MANAGER)
 
     def test_manager_mutations_atomic_and_fenced(self):
         s, f = v3.acquire(self.s, "a", "worker", "S000", 1)
@@ -327,7 +327,22 @@ class ManagedLeaseCompatibilityTests(unittest.TestCase):
             result, _ = v3.acquire(state, "a", "new-run", "S000", 10,
                                    cold_run_exists=lambda _: False)
             self.assertEqual(result["runs"]["new-run"]["expires"], expected)
-        self.assertEqual(v3.REVIEW_SECONDS, 900)
+        self.assertEqual(v3.REVIEW_SECONDS, 300)
+        self.assertEqual(v3.V3_REVIEW_SECONDS, 900)
+
+    def test_managed_work_continues_without_manager(self):
+        state, manager_fence = v3.acquire(self.hot, v3.MANAGER, "manager", "S000", 10)
+        state = v3.manager_pass(state, "manager", manager_fence, 11,
+                                state["revision"], progress())
+        state, fence = v3.acquire(state, "a", "worker", "S000", 12)
+        self.assertNotIn(v3.MANAGER, v3.candidates(state, "S000", 910))
+        self.assertEqual(v3.candidates(state, "S000", 911)[0], v3.MANAGER)
+        self.assertEqual(state["tasks"][v3.MANAGER]["status"], "OPEN")
+        # Review is due, but the specialist can renew and finish independently.
+        state = v3.renew(state, "a", "worker", fence, 911, progress())
+        state = v3.finish(state, "a", "worker", fence, 912, "CLOSED", progress())
+        self.assertEqual(state["tasks"]["a"]["status"], "CLOSED")
+        self.assertEqual(state["tasks"][v3.MANAGER]["status"], "OPEN")
 
     def test_old_expiry_preserved_and_renewal_upgrades(self):
         renewed = v3.renew(self.old, "a", "old-run", self.fence, 129)
