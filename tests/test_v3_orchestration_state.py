@@ -331,10 +331,12 @@ class ManagedLeaseCompatibilityTests(unittest.TestCase):
         self.assertEqual(v3.V3_REVIEW_SECONDS, 900)
 
     def test_managed_work_continues_without_manager(self):
-        state, manager_fence = v3.acquire(self.hot, v3.MANAGER, "manager", "S000", 10)
+        state, manager_fence = v3.acquire(self.hot, v3.MANAGER, "manager", "S000", 10,
+                                          cold_run_exists=lambda _: False)
         state = v3.manager_pass(state, "manager", manager_fence, 11,
                                 state["revision"], progress())
-        state, fence = v3.acquire(state, "a", "worker", "S000", 12)
+        state, fence = v3.acquire(state, "a", "worker", "S000", 12,
+                                  cold_run_exists=lambda _: False)
         self.assertNotIn(v3.MANAGER, v3.candidates(state, "S000", 910))
         self.assertEqual(v3.candidates(state, "S000", 911)[0], v3.MANAGER)
         self.assertEqual(state["tasks"][v3.MANAGER]["status"], "OPEN")
