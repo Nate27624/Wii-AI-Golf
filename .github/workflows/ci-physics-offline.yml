@@ -9,6 +9,11 @@ on:
       - 'tests/test_terrain_lie.py'
       - 'tests/test_physics_*.py'
       - 'research/studies/S003-P0-FIRST-CONTACT-SOLVER-01.md'
+      - 'docs/v3-chat-entry-live.md'
+      - 'docs/v3-five-worker-acceptance.md'
+      - 'docs/v3-recovery-acceptance.md'
+      - 'docs/v3-hold-reconciliation.md'
+      - 'docs/v3-latency-study.md'
       - '.github/workflows/ci-physics-offline.yml'
   workflow_dispatch:
 
