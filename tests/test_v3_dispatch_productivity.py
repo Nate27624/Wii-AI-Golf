@@ -49,7 +49,17 @@ class DispatchProductivityTests(unittest.TestCase):
                                       "c"*64, 0, 0, 0, 0, True, True, True, True)
             approval = cutover.Approval(phase.phase, target, phase.epoch,
                                         obs.head, obs.goal, obs.manifest)
-            self.broker.transition_cutover(target, approval, obs)
+            # Retain all imported reservations using an explicit synthetic
+            # activation plan; never bypass the production transition gate.
+            if target == cutover.V3_ACTIVE:
+                plan = {"evidence_sha256": "e"*64,
+                        "holds": {k: "RETAIN" for k in self.holds}, "open": {}}
+                pin = state.activation_plan_digest(plan)
+                self.broker.transition_cutover(
+                    target, replace(approval, manifest=pin),
+                    replace(obs, manifest=pin), plan=plan)
+            else:
+                self.broker.transition_cutover(target, approval, obs)
 
     def request(self, worker, key, action, payload=None):
         return self.broker.request(self.tokens[worker], key, action, payload or {},
